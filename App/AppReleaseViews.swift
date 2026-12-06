@@ -287,9 +287,11 @@ struct ReleaseDetailView: View {
         )
         .navigationTitle(automatic ? CWL("版本更新") : CWL("版本详情"))
         .navigationBarTitleDisplayMode(.inline)
+        // iOS 15 的 ToolbarContentBuilder 没有 buildIf，toolbar 里不能直接写 if。
+        // 用 ToolbarItemGroup 包一层，组内返回条件视图，始终只有一个 toolbar 元素。
         .toolbar {
-            if close != nil {
-                ToolbarItem(placement: .confirmationAction) {
+            ToolbarItemGroup(placement: .confirmationAction) {
+                if close != nil {
                     Button(CWL("完成")) {
                         if automatic { AppUpdatePolicy().snooze() }
                         finish()

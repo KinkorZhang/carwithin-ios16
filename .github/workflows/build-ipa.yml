@@ -1,10 +1,13 @@
 name: Build IPA
 
-# CarWithin 1.0.10 · iOS 16 视频流补丁版（Build 27）
+# CarWithin 1.0.10 · Build 30 · iOS 15 兼容版
 # 在 GitHub 的 macOS runner 上编译，产物为未签名 IPA，下载后自行签名安装。
 #
 # 用法：
-#   1. 把本仓库推到 GitHub（公开或私有均可，公开仓库的 Actions 分钟数免费）
+#   1. 先在仓库 Settings → Secrets and variables → Actions 里加一个 secret：
+#        名称：TDS_IDENTITY_B64
+#        值：三个身份文件打成的 base64 tar.gz（见 README 里的打包命令）
+#      不加也能编，但产物不带 MFi 身份，连车机会失败。
 #   2. Actions 页面 → Build IPA → Run workflow
 #   3. 跑完后在页面底部 Artifacts 里下载 CarWithin-ipa
 
@@ -32,18 +35,23 @@ jobs:
           sw_vers
           xcodebuild -showsdks | grep -i iphoneos || true
 
-      - name: 检查身份文件
+      - name: 注入身份文件（来自 Actions Secret）
+        env:
+          TDS_IDENTITY_B64: ${{ secrets.TDS_IDENTITY_B64 }}
         run: |
-          # 仓库里不放身份文件（含私钥，不能进公开仓库），构建时从 Release 资产拉取。
-          if [ ! -f App/BundledIdentity/private.x963 ]; then
-            mkdir -p App/BundledIdentity
-            base="https://github.com/${{ github.repository }}/releases/download/identity-1.0.10"
-            for f in certificate.p7b leaf.cer private.x963; do
-              curl -fsSL "$base/$f" -o "App/BundledIdentity/$f" || { echo "::error::下载 $f 失败"; exit 1; }
-            done
+          set -euo pipefail
+          mkdir -p App/BundledIdentity
+          if [ -z "${TDS_IDENTITY_B64:-}" ]; then
+            echo "::warning::未配置 TDS_IDENTITY_B64，产物将不含 MFi 身份，无法连车机。"
+            exit 0
           fi
+          echo "$TDS_IDENTITY_B64" | base64 --decode > /tmp/identity.tar.gz
+          tar -xzf /tmp/identity.tar.gz -C App/BundledIdentity
+          rm -f /tmp/identity.tar.gz
           ls -l App/BundledIdentity
-          test -s App/BundledIdentity/private.x963 || { echo "::error::身份文件为空"; exit 1; }
+          for f in certificate.p7b leaf.cer private.x963; do
+            test -s "App/BundledIdentity/$f" || { echo "::error::缺少 $f"; exit 1; }
+          done
 
       - name: 生成 Xcode 工程
         env:
@@ -51,7 +59,10 @@ jobs:
           TDS_WIFI_ENTITLEMENTS: App/TDSCarKit.entitlements
         run: |
           python3 Tools/generate_project.py
-          ls TDSCarKit.xcodeproj
+          echo "=== 部署目标 ==="
+          grep -o 'IPHONEOS_DEPLOYMENT_TARGET = [^;]*;' TDSCarKit.xcodeproj/project.pbxproj | sort -u
+          echo "=== 弱链接 ==="
+          grep -o 'OTHER_LDFLAGS = [^;]*;' TDSCarKit.xcodeproj/project.pbxproj | sort -u
 
       - name: 编译（arm64 Release，未签名）
         run: |
@@ -74,15 +85,27 @@ jobs:
         if: failure()
         run: |
           echo "===== error: 行 ====="
-          grep -n "error:" build.log | head -60 || true
-          echo "===== 最后 80 行 ====="
-          tail -80 build.log || true
+          grep -n "error:" build.log | head -80 || true
+          echo "===== 最后 100 行 ====="
+          tail -100 build.log || true
+
+      - name: 校验最低系统版本
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release-iphoneos/TDSCarKit.app"
+          test -d "$APP" || { echo "::error::找不到 $APP"; exit 1; }
+          echo "=== Info.plist ==="
+          /usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$APP/Info.plist" || echo "(未设置)"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist"
+          echo "=== Mach-O LC_BUILD_VERSION ==="
+          otool -l "$APP/TDSCarKit" | grep -A4 LC_BUILD_VERSION | head -8
+          echo "=== 残留 NavigationStack 符号数 ==="
+          nm -u "$APP/TDSCarKit" 2>/dev/null | grep -c "NavigationStack" || true
 
       - name: 打包 IPA
         run: |
           set -euo pipefail
           APP="build/Build/Products/Release-iphoneos/TDSCarKit.app"
-          test -d "$APP" || { echo "找不到 $APP"; exit 1; }
           rm -rf "$APP/_CodeSignature"
           rm -f "$APP/embedded.mobileprovision"
 
@@ -105,16 +128,18 @@ jobs:
           mkdir -p build/Payload
           cp -R "$APP" build/Payload/
           cd build
-          zip -qry ../CarWithin-1.0.10-ios16-video-unsigned.ipa Payload
+          zip -qry ../CarWithin-1.0.10-b30-ios15-unsigned.ipa Payload
           cd ..
-          ls -lh CarWithin-1.0.10-ios16-video-unsigned.ipa
-          unzip -l CarWithin-1.0.10-ios16-video-unsigned.ipa | head -20
+          ls -lh CarWithin-1.0.10-b30-ios15-unsigned.ipa
+          shasum -a 256 CarWithin-1.0.10-b30-ios15-unsigned.ipa | tee SHA256.txt
+          unzip -l CarWithin-1.0.10-b30-ios15-unsigned.ipa | head -20
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
           name: CarWithin-ipa
           path: |
-            CarWithin-1.0.10-ios16-video-unsigned.ipa
+            CarWithin-1.0.10-b30-ios15-unsigned.ipa
+            SHA256.txt
             build.log
           retention-days: 30

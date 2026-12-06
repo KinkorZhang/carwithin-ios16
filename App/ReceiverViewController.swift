@@ -1420,6 +1420,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         case 2: codec = .h265
         default: codec = screen?.supportsH265 == true ? .h265 : .h264
         }
+        // 车机浏览器走 HTTP（MSE）时不要 H.265：视频是浏览器硬解，只有 HTTPS
+        // 接收页（WebCodecs）才用得到 h265Ok。HTTP 页面给 H.265 会连续报
+        // 「不支持 h265」并每 10 秒重连一次。HTTPS 页面才有 WebCodecs 可用。
+        if outputMode == .browser, codec == .h265, secureBrowserPort == nil { codec = .h264 }
         if outputMode != .browser { codec = .h264 }
         let defaultIconWidth = ReceiverConfiguration.iconSizes[max(0, iconSizeControl.selectedSegmentIndex)].widthMM
         let iconWidth = followsCarScreen ? screen?.iconWidthMM ?? defaultIconWidth : defaultIconWidth
@@ -2123,6 +2127,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: soundOutput != .phone || audioRequiredForInstrument,
                 videoOutputPort: outputPort, secureVideoOutputPort: httpsPort,
                 deviceID: ReceiverConfiguration.persistentDeviceID())
+            // 本机模式必须显式带上编码选择：这个初始化器会把 videoCodec 重置为默认的
+            // H.264，而 configureDisplay() 虽然把 plan 写进了 config，但本机分支之后
+            // 没有把 plan.codec 写回 config（只有「投到 iPad」分支写回过），
+            // 结果是界面显示「自动/H.265」、SETUP 里却声明 H.264。
+            config.videoCodec = planDisplay(for: targetScreen).codec
             if !restartingAutomatically {
                 autoRestarts = 0; lightLevel = 0; reportedScreen = nil; primaryViewer = nil
                 browserBackgroundRecovery = .ready

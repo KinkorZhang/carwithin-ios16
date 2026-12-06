@@ -36,10 +36,13 @@ enum CarPlayInfo {
         // 否则它会停在控制会话里等触发，视频 SETUP 迟迟不来（表现就是控制全通、画面不出）。
         let initialStream: [String: Any] = ["originXPixels": drawn.x, "originYPixels": drawn.y,
                                             "zIndex": 0, "uuid": displayID]
-        let display: [String: Any] = ["uuid": displayID, "type": 110, "maxFPS": sanitizedFPS(config.maxFPS),
+        // 与极核一致：主屏声明成「纯旋钮」输入（3），并带 uid。iOS 16 只有在
+        // 这份 display 描述完全可信时才会真正推流；缺 uid / 输入设备类型对不上，
+        // 表现就是控制会话建立后视频流一直不来。
+        let display: [String: Any] = ["uuid": displayID, "uid": displayID, "type": 110, "maxFPS": sanitizedFPS(config.maxFPS),
             "widthPixels": config.width, "heightPixels": config.height,
             "widthPhysical": widthPhysical, "heightPhysical": heightPhysical,
-            "features": displayFeatureHighFidelityTouch | displayFeatureKnobs, "primaryInputDevice": 1,
+            "features": displayFeatureHighFidelityTouch | displayFeatureKnobs, "primaryInputDevice": 3,
             // 0 = automatic; the live day/night state follows with setNightMode.
             "uiAppearanceMode": 0, "uiAppearanceSetting": 0, "mapAppearanceMode": 0, "mapAppearanceSetting": 0,
             "initialVideoStreams": [initialStream],

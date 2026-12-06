@@ -1,5 +1,15 @@
 import Foundation
 
+/// 记录「上一次 CarPlay 会话是否真的建立过」，用来判断再次启动前是否需要先发停止请求。
+/// 进程被杀时这个标记会留在磁盘上，下一次启动正好可以把残留会话显式关掉。
+enum CarPlaySessionJournal {
+    private static let key = "carPlaySessionWasLive"
+    static var sessionWasLive: Bool {
+        get { UserDefaults.standard.bool(forKey: key) }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+}
+
 /// Main-queue session for the direct accessory transport.
 final class SameDeviceProbe {
     private let transport = DirectAccessoryTransport()
@@ -19,15 +29,6 @@ final class SameDeviceProbe {
     private var requested = false
     private var controlConnected = false
     private var expectsLocalControl = true
-    /// iOS 16 的启动请求必须「尽早发 + 持续重发」。
-    /// 之前那版等到 Bonjour add 才发，实测会在 0x4300 之后空转 45 秒：
-    /// 因为 iPhone 收到 0x4301 后要连的是 _airplay._tcp 里 raPA 指向的端口，
-    /// 而不是这里 RTSP 监听的端口，所以只靠「等 Bonjour」并不能解决问题。
-    /// 现在 0x4300 一到就发，并在拿到控制连接前每秒重发一次。
-    private var retryTimer: DispatchSourceTimer?
-    private var retryCount = 0
-    /// 重发 0x4301 时屏蔽「发送 iAP2 消息」日志，避免刷屏。
-    private var suppressSendLog = false
     /// 0x4301 发出后 45 秒内没有控制连接时的复查计时器（每秒一次，静默）。
     /// 注意：不能在这里调用 finish()/stop()——那会把整个配件会话拆掉，
     /// 之后再来的控制连接就没人接，画面也就起不来。这里只做提醒。
@@ -35,6 +36,20 @@ final class SameDeviceProbe {
     private var controlWarningLogged = false
     private var controlConnectAt: Date?
     private var didReportControlLate = false
+
+    /// 同一次启动内允许重建几次本机配件端点。iOS 的 CarPlay 会话状态是按配件端点缓存的，
+    /// 上一次异常收尾后新会话会被忽略；换一个端点标识 + 显式停止旧会话通常就能恢复，不必重启手机。
+    private let maxAttempts = 3
+    private var attemptIndex = 0
+    private var baseDeviceID = ""
+    private var activeDeviceID = ""
+
+    /// 重建前等待系统回 0x4304 的挂起点：收到确认提前触发，2 秒没回就按超时兜底。
+    private var stopAckHandler: (() -> Void)?
+    private var teardownToken: UUID?
+    /// 重建流程期间发出的 0x4301 不算「会话失败」，静默重发。
+    private var suppressSendLog = false
+
     var onLog: ((String) -> Void)?
     var onFinished: ((String) -> Void)?
     var onStage: ((String) -> Void)?
@@ -42,12 +57,31 @@ final class SameDeviceProbe {
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, expectsLocalControl: Bool = true) {
         stop(); active = true; self.identity = identity; self.configuration = configuration
         self.expectsLocalControl = expectsLocalControl
-        let run = generation
+        self.baseDeviceID = configuration.deviceID
+        self.attemptIndex = 0
+        beginAttempt()
+    }
+
+    /// 建立一次本机配件端点并跑完整条 iAP2 握手。重试时整段重来，但换一个端点标识。
+    private func beginAttempt() {
+        guard active, let configuration else { return }
+        let run = UUID()
+        generation = run
+        transport.stop()
+        parser = IAP2Parser()
+        messageBytes = Data()
+        sequence = 0x10; acknowledgement = 0; session = 1
+        lastPayloadSequence = nil
+        linked = false; authenticated = false; identified = false
+        requested = false; controlConnected = false
+        activeDeviceID = Self.rotatedDeviceID(baseDeviceID, attempt: attemptIndex)
+
         transport.onData = { [weak self] data in self?.receive(data) }
         do {
             // Use transport type 2 for a Wi-Fi accessory connection.
-            try transport.start(withIdentifier: configuration.deviceID, transportType: 2)
-            stage(CWL("已创建本机配件端点（传输类型 2），正在建立 iAP2"))
+            try transport.start(withIdentifier: activeDeviceID, transportType: 2)
+            stage(CWL("已创建本机配件端点（传输类型 2，第 {1}/3 次 · {2}），正在建立 iAP2",
+                      [String(describing: attemptIndex + 1), String(describing: activeDeviceID)]))
             try transport.send(IAP2Packet.presence)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                 guard let self, self.active, self.generation == run else { return }
@@ -64,31 +98,38 @@ final class SameDeviceProbe {
                 if self.linked && self.authenticated && self.identified { return }
                 self.finish(CWL("会话启动超时（链路={1}，认证={2}，识别={3}）", [String(describing: self.linked), String(describing: self.authenticated), String(describing: self.identified)]))
             }
+            // 45 秒仍没拿到控制连接：不再拆会话，而是先停掉系统里残留的 CarPlay 会话，
+            // 换一个配件端点标识重来。这一步是「不必重启 iPhone」的关键。
             DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in
                 guard let self, self.active, self.generation == run else { return }
                 if !self.requested {
                     self.finish(CWL("配件识别已完成，iPhone 尚未允许启动 CarPlay。"))
+                    return
                 }
-                // 不再在 45 秒时拆会话：控制连接晚到是正常的（iPhone 要先启动
-                // CarPlay 进程、再连 RTSP），之前在这里 stop() 会直接把会话干掉，
-                // 表现为「请求已发、连接一直不来」，而随后浏览器投屏却一切正常。
-                // 现在只做一次性提醒，会话保持存活，连接一到照样接上。
-                self.startControlWatchdog(configuration, run: run)
+                self.handleControlTimeout(run)
             }
         } catch { finish(CWL("本机传输失败：{1}", [String(describing: error.localizedDescription)])) }
     }
+
     func stop() {
-        active = false; generation = UUID(); transport.stop(); transport.onData = nil; parser = IAP2Parser()
-        identity = nil; configuration = nil; messageBytes = Data(); sequence = 0x10; acknowledgement = 0
-        session = 1; lastPayloadSequence = nil; linked = false; authenticated = false; identified = false; requested = false; controlConnected = false
-        retryTimer?.cancel(); retryTimer = nil; retryCount = 0; suppressSendLog = false
-        controlWatchdog?.cancel(); controlWatchdog = nil; controlWarningLogged = false
-        controlConnectAt = nil; didReportControlLate = false
+        guard active else { stopOnQueue(); return }
+        // 只要链路还活着、且已经走到「请求 CarPlay」这一步，就显式让系统结束会话。
+        // 不能只看 controlConnected：会话可能在 7000 之前就被系统挂住，那种僵尸会话
+        // 正是下一次启动收不到控制连接的元凶。
+        if controlConnected || requested {
+            if (try? send(IAP2Message(id: 0x4303, parameters: []))) != nil {
+                onLog?(CWL("已请求系统停止 CarPlay 会话（0x4303）"))
+            }
+            // 只有真的连上过才保留标记，留给下一次启动再补一刀。
+            CarPlaySessionJournal.sessionWasLive = controlConnected
+        }
+        stopOnQueue()
     }
+
     func didConnectControl() {
         guard active else { return }
         controlConnected = true
-        retryTimer?.cancel(); retryTimer = nil
+        CarPlaySessionJournal.sessionWasLive = true
         controlWatchdog?.cancel(); controlWatchdog = nil
         controlConnectAt = Date()
         if controlWarningLogged && !didReportControlLate {
@@ -98,43 +139,94 @@ final class SameDeviceProbe {
         stage(CWL("CarPlay 控制连接已建立，正在协商会话"))
     }
 
-    /// 45 秒后仍没有控制连接时的静默复查：只提醒一次，绝不拆会话。
-    /// 一旦连接建立，didConnectControl() 会立刻取消这个计时器。
-    private func startControlWatchdog(_ configuration: ReceiverConfiguration, run: UUID) {
-        guard expectsLocalControl, controlWatchdog == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now(), repeating: 1.0)
-        timer.setEventHandler { [weak self] in
-            guard let self, self.active, self.generation == run else { return }
-            if self.controlConnected {
-                self.controlWatchdog?.cancel(); self.controlWatchdog = nil; return
-            }
-            // 控制连接随时可能晚到，这里继续低频重发 0x4301（静默），提高命中率。
-            if self.retryCount < 300 {
-                self.retryCount += 1
-                self.suppressSendLog = true
-                defer { self.suppressSendLog = false }
-                try? self.requestSession(configuration)
-            }
-            guard !self.controlWarningLogged else { return }
-            self.controlWarningLogged = true
-            let ip = ReceiverConfiguration.wifiIPv4Address() ?? CWL("未知")
-            let bssid = ReceiverConfiguration.wifiBSSID() ?? CWL("未取得")
-            self.onLog?(CWL("已等待 {1} 秒仍未收到控制连接（已发 {2} 次启动请求），会话保持不中断，继续等待。本机地址 {3}，BSSID {4}。",
-                            [String(describing: 45), String(describing: self.retryCount + 1), String(describing: ip), String(describing: bssid)]))
+    /// 控制连接迟迟不来：先无条件把旧会话停掉，等系统确认释放后换一个配件端点标识重来。
+    private func handleControlTimeout(_ run: UUID) {
+        guard active, generation == run, expectsLocalControl, !controlConnected else { return }
+        guard attemptIndex + 1 < maxAttempts else {
+            CarPlaySessionJournal.sessionWasLive = false
+            finish(CWL("已自动重建 CarPlay 会话 3 次，仍未收到控制连接。可先在系统设置里关掉蓝牙再打开后重试；仍不行再重启 iPhone。"))
+            return
         }
-        controlWatchdog = timer
-        timer.resume()
+        attemptIndex += 1
+        stage(CWL("CarPlay 控制连接超时，正在重建会话（第 {1}/3 次）…", [String(describing: attemptIndex + 1)]))
+
+        // 不再依赖本地标记：它只能证明「我们这边连上过」，证明不了 carplayd 有没有留着会话。
+        // 只要 iAP2 链路在，就先发 0x4303，让系统自己把旧会话清掉。
+        var askedStop = false
+        if linked || requested {
+            if (try? send(IAP2Message(id: 0x4303, parameters: []))) != nil {
+                onLog?(CWL("已请求系统停止上一次 CarPlay 会话（0x4303），等待释放"))
+                askedStop = true
+            }
+        } else {
+            onLog?(CWL("iAP2 链路尚未建立，跳过停止请求，直接重建配件端点"))
+        }
+        CarPlaySessionJournal.sessionWasLive = false
+
+        let token = UUID()
+        teardownToken = token
+        generation = token
+
+        let rebuild: () -> Void = { [weak self] in
+            guard let self, self.active, self.teardownToken == token else { return }
+            self.teardownToken = nil
+            self.stopAckHandler = nil
+            self.transport.onData = nil
+            self.transport.stop()
+            self.beginAttempt()
+        }
+
+        guard askedStop else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { rebuild() }
+            return
+        }
+
+        // 收到 0x4304 说明系统已经放掉旧会话，提前重建；否则最多等 2 秒。
+        stopAckHandler = { [weak self] in
+            guard let self, self.active, self.teardownToken == token else { return }
+            self.stopAckHandler = nil
+            self.onLog?(CWL("系统已释放上一次会话，立即重建配件端点"))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { rebuild() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self, self.active, self.teardownToken == token else { return }
+            self.onLog?(CWL("等待 0x4304 超时，直接重建配件端点"))
+            rebuild()
+        }
     }
+
+    /// 每次重试换一个端点标识：CarPlay 的会话缓存是按配件来的，换标识等于换一台「新配件」。
+    private static func rotatedDeviceID(_ base: String, attempt: Int) -> String {
+        guard attempt > 0 else { return base }
+        var parts = base.split(separator: ":").map(String.init)
+        guard parts.count == 6, var tail = UInt8(parts[5], radix: 16) else { return base }
+        var candidate = (tail & 0xFC) | UInt8(attempt & 0x03)
+        if candidate == tail { candidate = (tail & 0xFC) | UInt8((attempt + 1) & 0x03) }
+        tail = candidate
+        parts[5] = String(format: "%02X", tail)
+        return parts.joined(separator: ":")
+    }
+
+    private func stopOnQueue() {
+        active = false; generation = UUID(); transport.stop(); transport.onData = nil; parser = IAP2Parser()
+        identity = nil; configuration = nil; messageBytes = Data(); sequence = 0x10; acknowledgement = 0
+        session = 1; lastPayloadSequence = nil; linked = false; authenticated = false; identified = false; requested = false; controlConnected = false
+        controlWatchdog?.cancel(); controlWatchdog = nil; controlWarningLogged = false
+        controlConnectAt = nil; didReportControlLate = false
+        attemptIndex = 0; activeDeviceID = ""
+        stopAckHandler = nil; teardownToken = nil
+    }
+
     private func requestSession(_ configuration: ReceiverConfiguration) throws {
         let wifi = try AccessoryMessages.WiFi(ssid: configuration.ssid, password: configuration.password, channel: configuration.wifiChannel)
         // 本机模式优先用 accessoryAddress（iPhone 当前 Wi-Fi 网段的地址）。
         let address = configuration.accessoryAddress.isEmpty ? configuration.address : configuration.accessoryAddress
         try send(AccessoryMessages.startSession(address: address, port: configuration.port,
-            deviceID: configuration.deviceID, wifi: wifi))
+            deviceID: activeDeviceID.isEmpty ? configuration.deviceID : activeDeviceID, wifi: wifi))
     }
+
     private func stage(_ message: String) { onLog?(message); onStage?(message) }
-    private func finish(_ message: String) { onLog?(message); stop(); onFinished?(message) }
+    private func finish(_ message: String) { onLog?(message); stopOnQueue(); onFinished?(message) }
     private func ack() throws {
         try transport.send(IAP2Packet(control: 0x40, sequence: sequence, acknowledgement: acknowledgement, session: 0).encoded())
     }
@@ -189,11 +281,27 @@ final class SameDeviceProbe {
             try send(IAP2Message(id: 0xaa03, parameters: [IAP2Parameter(id: 0, value: identity.sign(challenge: challenge))]))
         case 0xaa04: finish(CWL("iOS 拒绝了配件认证（0xAA04）"))
         case 0xaa05: authenticated = true; stage(CWL("iOS 已接受配件认证"))
-        case 0x1d00: try send(AccessoryMessages.identification(name: configuration.name, deviceID: configuration.deviceID))
+        case 0x1d00:
+            try send(AccessoryMessages.identification(name: configuration.name,
+                deviceID: activeDeviceID.isEmpty ? configuration.deviceID : activeDeviceID,
+                serial: String(format: "SN%06d", attemptIndex + 1)))
         case 0x1d02: identified = true; stage(CWL("iOS 已接受配件识别，正在等待 CarPlay 可用通知"))
         case 0x1d03:
             let rejected = message.parameters.map { String(format: "%04X:%@", $0.id, $0.value.prefix(32).map { String(format: "%02X", $0) }.joined()) }.joined(separator: ",")
             finish(CWL("iOS 拒绝了配件识别（0x1D03）：{1}", [String(describing: rejected)]))
+        case 0x4302:
+            let detail = message.parameters.map { String(format: "%04X:%@", $0.id, $0.value.prefix(32).map { String(format: "%02X", $0) }.joined()) }.joined(separator: ",")
+            if teardownToken != nil {
+                // 重建过程中收到拒绝（例如对 0x4303 的应答），不算致命，继续换端点重试。
+                onLog?(CWL("重建期间收到 iOS 拒绝（0x4302）：{1}", [String(describing: detail)]))
+            } else {
+                finish(CWL("iOS 拒绝了 CarPlay 会话请求（0x4302）：{1}", [String(describing: detail)]))
+            }
+        case 0x4304:
+            onLog?(CWL("系统已确认 CarPlay 会话停止（0x4304）"))
+            let handler = stopAckHandler
+            stopAckHandler = nil
+            handler?()
         case 0x4300:
             guard authenticated, identified else { throw ProtocolError.malformed(CWL("认证或识别完成前收到 CarPlay 可用通知")) }
             for group in message.parameters {
@@ -204,23 +312,14 @@ final class SameDeviceProbe {
             }
             if controlConnected || (!expectsLocalControl && requested) { return }
             beginSession(configuration)
-        // 0x4302 / 0x4303：iOS 16 会主动查询配件是否支持有线/无线 CarPlay 传输。
-        // 不回答时它会把「可用传输」当成未确认，0x4301 之后就一直不发起连接。
-        // 这两个响应 1.0.10 里完全没有，日志里也看不到任何回包，是这次最主要的新增点。
-        case 0x4302, 0x4303:
-            let transport: UInt8 = message.id == 0x4302 ? 1 : 2
-            try send(IAP2Message(id: message.id &+ 1, parameters: [IAP2Parameter(id: 0, value: Data([transport, 1]))]))
-            onLog?(CWL("已确认 CarPlay 传输 {1} 可用", [String(describing: transport)]))
         default: onLog?(String(format: CWL("未处理的配件消息 0x%04X"), message.id))
         }
     }
 
-    /// 立刻发出 0x4301，并在拿到控制连接之前按节奏重发。
-    /// 重发只走 iAP2，不重复打日志，避免 45 秒里刷出 30 行同样的消息。
+    /// 0x4300 之后立刻发一次 0x4301，再补发两次；45 秒的看门狗接管后续重试。
     private func beginSession(_ configuration: ReceiverConfiguration) {
         guard active else { return }
         if !requested {
-            requested = true
             do { try requestSession(configuration) }
             catch { finish(CWL("会话请求失败：{1}", [String(describing: error)])); return }
             let target = configuration.accessoryAddress.isEmpty ? configuration.address : configuration.accessoryAddress
@@ -228,30 +327,41 @@ final class SameDeviceProbe {
                 ? CWL("已请求在 {1}:{2} 启动 CarPlay，会话正在等待 TCP 连接", [String(describing: target), String(describing: configuration.port)])
                 : CWL("已向 {1}（{2}:{3}）请求 CarPlay。请保持此 App 运行并查看 iPad 画面。", [String(describing: configuration.name), String(describing: configuration.address), String(describing: configuration.port)]))
         }
-        guard expectsLocalControl, retryTimer == nil else { return }
-        // 0.5s 起每 1s 一次，最多 30 次（覆盖 iOS 16 慢速 Bonjour 上线）。
         let run = generation
+        for delay in [2.0, 4.5] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.active, self.generation == run, !self.controlConnected else { return }
+                self.suppressSendLog = true
+                defer { self.suppressSendLog = false }
+                do { try self.requestSession(configuration) }
+                catch { self.finish(CWL("会话重试失败：{1}", [String(describing: error)])) }
+            }
+        }
+        requested = true
+        guard expectsLocalControl, controlWatchdog == nil else { return }
+        startControlWatchdog(configuration, run: run)
+    }
+
+    /// 控制连接迟迟不来时的静默复查：低频重发 0x4301，只提醒一次。
+    /// 真正的「重建」由 45 秒的 handleControlTimeout 负责，这里只续命。
+    private func startControlWatchdog(_ configuration: ReceiverConfiguration, run: UUID) {
+        guard expectsLocalControl, controlWatchdog == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 0.5, repeating: 1.0)
+        timer.schedule(deadline: .now(), repeating: 1.0)
         timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            guard self.active, self.generation == run, !self.controlConnected else {
-                self.retryTimer?.cancel(); self.retryTimer = nil; return
+            guard let self, self.active, self.generation == run else { return }
+            if self.controlConnected {
+                self.controlWatchdog?.cancel(); self.controlWatchdog = nil; return
             }
-            self.retryCount += 1
-            if self.retryCount > 30 {
-                self.retryTimer?.cancel(); self.retryTimer = nil
-                let ip = ReceiverConfiguration.wifiIPv4Address() ?? CWL("未知")
-                self.onLog?(CWL("已重试 30 次仍未建立控制连接：请确认 iPhone 与本机在同一 Wi-Fi（当前 {1}），并检查该网络是否开启了客户端隔离。", [String(describing: ip)]))
-                return
-            }
-            // 静默重发：requestSession 内部走 send，这里临时屏蔽日志。
             self.suppressSendLog = true
             defer { self.suppressSendLog = false }
-            do { try self.requestSession(configuration) }
-            catch { self.finish(CWL("会话重试失败：{1}", [String(describing: error)])) }
+            try? self.requestSession(configuration)
+            guard !self.controlWarningLogged else { return }
+            self.controlWarningLogged = true
+            let ip = ReceiverConfiguration.wifiIPv4Address() ?? CWL("未知")
+            self.onLog?(CWL("控制连接尚未建立，会话保持不中断，继续重发启动请求。本机地址 {1}。", [String(describing: ip)]))
         }
-        retryTimer = timer
+        controlWatchdog = timer
         timer.resume()
     }
 }

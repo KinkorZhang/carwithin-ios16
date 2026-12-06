@@ -1,0 +1,120 @@
+name: Build IPA
+
+# CarWithin 1.0.12 · iOS 16 CarPlay 控制连接修复版
+# 在 GitHub 的 macOS runner 上编译，产物为未签名 IPA，下载后自行签名安装。
+#
+# 用法：
+#   1. 把本仓库推到 GitHub（公开或私有均可，公开仓库的 Actions 分钟数免费）
+#   2. Actions 页面 → Build IPA → Run workflow
+#   3. 跑完后在页面底部 Artifacts 里下载 CarWithin-ipa
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: 'Bundle ID'
+        required: false
+        default: 'com.hanlinzhou.SameDeviceCarPlayPoC'
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 环境信息
+        run: |
+          xcodebuild -version
+          sw_vers
+          xcodebuild -showsdks | grep -i iphoneos || true
+
+      - name: 检查身份文件
+        run: |
+          # 仓库里不放身份文件（含私钥，不能进公开仓库），构建时从 Release 资产拉取。
+          if [ ! -f App/BundledIdentity/private.x963 ]; then
+            mkdir -p App/BundledIdentity
+            base="https://github.com/${{ github.repository }}/releases/download/identity-1.0.12"
+            for f in certificate.p7b leaf.cer private.x963; do
+              curl -fsSL "$base/$f" -o "App/BundledIdentity/$f" || { echo "::error::下载 $f 失败"; exit 1; }
+            done
+          fi
+          ls -l App/BundledIdentity
+          test -s App/BundledIdentity/private.x963 || { echo "::error::身份文件为空"; exit 1; }
+
+      - name: 生成 Xcode 工程
+        env:
+          TDS_BUNDLE_IDENTIFIER: ${{ inputs.bundle_id }}
+          TDS_WIFI_ENTITLEMENTS: App/TDSCarKit.entitlements
+        run: |
+          python3 Tools/generate_project.py
+          ls TDSCarKit.xcodeproj
+
+      - name: 编译（arm64 Release，未签名）
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project TDSCarKit.xcodeproj \
+            -scheme TDSCarKit \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            -quiet \
+            build 2>&1 | tee build.log
+
+      - name: 编译失败时输出关键错误
+        if: failure()
+        run: |
+          echo "===== error: 行 ====="
+          grep -n "error:" build.log | head -60 || true
+          echo "===== 最后 80 行 ====="
+          tail -80 build.log || true
+
+      - name: 打包 IPA
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release-iphoneos/TDSCarKit.app"
+          test -d "$APP" || { echo "找不到 $APP"; exit 1; }
+          rm -rf "$APP/_CodeSignature"
+          rm -f "$APP/embedded.mobileprovision"
+
+          # generate_project.py 会把 App/BundledIdentity/* 当资源打包，但资源可能被放进
+          # 子目录。这里兜底把三个身份文件铺到 .app 根目录，否则
+          # AccessoryIdentityStore.loadFromBundle() 找不到，MFi 认证会失败。
+          for f in certificate.p7b leaf.cer private.x963; do
+            if [ ! -f "$APP/$f" ]; then
+              found="$(find "$APP" -name "$f" -type f | head -1)"
+              if [ -n "$found" ]; then
+                cp "$found" "$APP/$f"
+                echo "已把 $found 复制到 .app 根目录"
+              else
+                echo "::warning::缺少 $f，产物将无法完成 MFi 认证"
+              fi
+            fi
+          done
+          ls -l "$APP"
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build
+          zip -qry ../CarWithin-1.0.12-ios16-unsigned.ipa Payload
+          cd ..
+          ls -lh CarWithin-1.0.12-ios16-unsigned.ipa
+          unzip -l CarWithin-1.0.12-ios16-unsigned.ipa | head -20
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-ipa
+          path: |
+            CarWithin-1.0.12-ios16-unsigned.ipa
+            build.log
+          retention-days: 30

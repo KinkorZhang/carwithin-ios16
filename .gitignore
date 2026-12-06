@@ -1,0 +1,48 @@
+# Local authentication, credentials and personal configuration
+.local/
+mfi/
+offline-mfi/
+IdentityImport/
+.env
+.env.*
+!.env.example
+*.p12
+*.p8
+*.pk8
+*.p7b
+*.cer
+*.pem
+*.key
+*.x963
+*.mobileprovision
+*.provisionprofile
+# Build output and caches
+.build/
+.build-cache/
+.swiftpm/
+build/
+build-*/
+DerivedData/
+*.app/
+*.ipa
+*.xcarchive/
+*.dSYM/
+*.log
+__pycache__/
+*.pyc
+# Xcode / macOS user state
+**/xcuserdata/
+*.xcuserstate
+.DS_Store
+# Local analysis artifacts
+analysis/
+reference/
+.DS_Store
+build/
+DerivedData/
+
+# 随包内置的 MFi 身份（仅用于个人侧载构建）
+!App/BundledIdentity/
+!App/BundledIdentity/*
+
+# 身份文件不进仓库：CI 从 Release 资产取

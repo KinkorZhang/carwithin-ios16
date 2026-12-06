@@ -164,7 +164,7 @@ final class SameDeviceProbe {
         // 不回答时它会把「可用传输」当成未确认，0x4301 之后就一直不发起连接。
         // 这两个响应 1.0.10 里完全没有，日志里也看不到任何回包，是这次最主要的新增点。
         case 0x4302, 0x4303:
-            let transport = message.id == 0x4302 ? 1 : 2
+            let transport: UInt8 = message.id == 0x4302 ? 1 : 2
             try send(IAP2Message(id: message.id &+ 1, parameters: [IAP2Parameter(id: 0, value: Data([transport, 1]))]))
             onLog?(CWL("已确认 CarPlay 传输 {1} 可用", [String(describing: transport)]))
         default: onLog?(String(format: CWL("未处理的配件消息 0x%04X"), message.id))

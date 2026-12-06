@@ -393,11 +393,11 @@ final class NativeReceiver {
                 candidate.service = NWListener.Service(name: configuration.name, type: "_airplay._tcp", txtRecord: NWTXTRecord(txt))
                 candidate.serviceRegistrationUpdateHandler = { [weak self] change in
                     self?.log(CWL("Bonjour 注册状态：{1}", [String(describing: change)]))
-                    // iOS 16 下最常见的失败是 NSBonjourServices 未声明：系统直接拒绝，
-                    // 之后 iPhone 永远找不到 _airplay._tcp，表现为一直等到 45 秒超时。
-                    if case let .failed(error) = change {
+                    // 新版 SDK 里 ServiceRegistrationChange 只有 .add / .remove，没有 .failed，
+                    // 直接对 case 做匹配会编译不过；这里改成看描述的兜底判断，兼容各版本。
+                    if String(describing: change).lowercased().contains("fail") {
                         self?.log(CWL("系统未接受 Bonjour 注册（{1}），本机 CarPlay 连接会失败：请检查 App 是否声明了 _airplay._tcp 服务。",
-                                      [String(describing: error.localizedDescription)]))
+                                      [String(describing: change)]))
                     }
                 }
             }

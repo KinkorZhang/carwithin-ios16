@@ -50,9 +50,12 @@ struct NinebotVehicleKeyStore {
         if status == errSecItemNotFound { return Record() }
         guard status == errSecSuccess else { throw Failure.system(status) }
         guard let data = result as? Data,
-              let record = try? JSONDecoder().decode(Record.self, from: data),
-              [record.confirmedKey, record.pendingKey].allSatisfy({ $0 == nil || $0!.count == 32 || $0!.count == 16 })
+              let record = try? JSONDecoder().decode(Record.self, from: data)
         else { throw Failure.invalidRecord }
+        // 拆开写：合并成一个表达式会让类型检查器超时（Swift 编译期报
+        // "unable to type-check this expression in reasonable time"）。
+        let keyLengths: [Int] = [record.confirmedKey?.count, record.pendingKey?.count].compactMap { $0 }
+        guard keyLengths.allSatisfy({ $0 == 32 || $0 == 16 }) else { throw Failure.invalidRecord }
         return record
     }
 

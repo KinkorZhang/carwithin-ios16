@@ -14,6 +14,9 @@ enum CarPlayInfo {
     /// Touch slots declared in the descriptor. CarPlay Maps uses two for pinch and rotate.
     static let touchContacts = 2
     private static let displayFeatureKnobs = 0x02
+    /// 0x08 = HighFidelityTouch。当前不用于主屏：该位要求配件提供可上报多指的 HID，
+    /// 与 primaryInputDevice = 3（纯旋钮）矛盾，iOS 16 会因此拒绝为这块屏开视频流。
+    /// 保留常量，供将来真做触控屏模式时使用。
     private static let displayFeatureHighFidelityTouch = 0x08
     static let defaultWidthPhysicalMM = 200
 
@@ -34,15 +37,21 @@ enum CarPlayInfo {
         let heightPhysical = max(1, Int((Double(widthPhysical) * Double(config.height) / Double(config.width)).rounded()))
         // iOS 16 只在 display 声明了 initialVideoStreams 时才认为这块屏「一开始就该有视频」，
         // 否则它会停在控制会话里等触发，视频 SETUP 迟迟不来（表现就是控制全通、画面不出）。
-        let initialStream: [String: Any] = ["originXPixels": drawn.x, "originYPixels": drawn.y,
+        // 极核的取值是 origin 0/0 + zIndex 0 + uuid 与 display 严格相等，这里保持一致：
+        // 该字段里的 origin 是相对整块屏的偏移，不是 viewArea 的偏移。
+        let initialStream: [String: Any] = ["originXPixels": 0, "originYPixels": 0,
                                             "zIndex": 0, "uuid": displayID]
-        // 与极核一致：主屏声明成「纯旋钮」输入（3），并带 uid。iOS 16 只有在
-        // 这份 display 描述完全可信时才会真正推流；缺 uid / 输入设备类型对不上，
-        // 表现就是控制会话建立后视频流一直不来。
+        // 与极核逐字节一致：主屏 features 只有 0x02（旋钮），primaryInputDevice = 3。
+        //
+        // 之前这里多带了 0x08（HighFidelityTouch）。该位要求配件同时提供能上报
+        // 多指触摸的 HID，而主屏声明 primaryInputDevice=3（纯旋钮）时 iPhone 会认为
+        // 两者矛盾，于是拒绝为这块屏开视频流——控制会话全通、RTSP SETUP/RECORD 都
+        // 正常、modesChanged 反复到达，但永远不会出现 type=110 的媒体流 SETUP。
+        // 极核只用 0x02 就能出画面，这里跟随它。
         let display: [String: Any] = ["uuid": displayID, "uid": displayID, "type": 110, "maxFPS": sanitizedFPS(config.maxFPS),
             "widthPixels": config.width, "heightPixels": config.height,
             "widthPhysical": widthPhysical, "heightPhysical": heightPhysical,
-            "features": displayFeatureHighFidelityTouch | displayFeatureKnobs, "primaryInputDevice": 3,
+            "features": displayFeatureKnobs, "primaryInputDevice": 3,
             // 0 = automatic; the live day/night state follows with setNightMode.
             "uiAppearanceMode": 0, "uiAppearanceSetting": 0, "mapAppearanceMode": 0, "mapAppearanceSetting": 0,
             "initialVideoStreams": [initialStream],

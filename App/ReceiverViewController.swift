@@ -2124,7 +2124,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 return
             }
             var config = ReceiverConfiguration(name: nameField.text ?? "CarWithin", address: address,
-                ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: soundOutput != .phone || audioRequiredForInstrument,
+                ssid: ssidField.text ?? "", password: password, wifiChannel: channel,
+                // 本机模式强制开启音频能力：iOS 16 在能力表里拿不到完整的音频 resource 时，
+                // 会停在控制会话、永不发起视频流 SETUP（极核源码对此有明确注释）。
+                // 这里只影响「能力声明」，声音实际仍由 iPhone 本机输出，不会从车机出声。
+                audioEnabled: true,
                 videoOutputPort: outputPort, secureVideoOutputPort: httpsPort,
                 deviceID: ReceiverConfiguration.persistentDeviceID())
             // 本机模式必须显式带上编码选择：这个初始化器会把 videoCodec 重置为默认的

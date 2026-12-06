@@ -96,8 +96,11 @@ final class CarPlayMediaSession {
                     throw ProtocolError.malformed(CWL("不支持的媒体流类型 {1}", [String(describing: type)]))
                 }
                 guard eventListener != nil else { throw ProtocolError.malformed(CWL("初始 SETUP 前请求了屏幕流")) }
-                replies.append(["type": 110, "dataPort": try setupScreen(connectionID.uint64Value),
-                                "streamConnectionID": connectionID])
+                // 与极核一致：110 的回复只有 {type, dataPort}，不回显 streamConnectionID。
+                // Build 27 加过这个回显，属于误加——规范里屏幕流的连接标识由 iPhone 在
+                // SETUP 请求里给出、配件侧只按它解密，不需要也不应该在回复里重复；
+                // 多出来的键会让 iOS 16 认为回复结构异常，从而丢弃这次流协商。
+                replies.append(["type": 110, "dataPort": try setupScreen(connectionID.uint64Value)])
             }
             response["streams"] = replies
         } else {

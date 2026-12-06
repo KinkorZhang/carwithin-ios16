@@ -368,6 +368,9 @@ final class NativeReceiver {
     }
     /// AirPlay 广播用的 TXT 记录。
     ///
+    /// 注意：同机 CarPlay 已不再发布任何 Bonjour（见 listen() 顶部注释），
+    /// 本函数当前无调用点，保留以便将来恢复「投到 iPad / 浏览器」的 AirPlay 广播。
+    ///
     /// iOS 16 的 CarPlay 在 0x4301 之后要靠 Bonjour 找到配件的 AirPlay 端点，
     /// 并且要求 raPA（AirPlay 端口）与 deviceid 同时出现在同一条记录里；
     /// 缺 raPA 时它会去连 7000 端口（RTSP 默认端口），于是表现为
@@ -386,21 +389,14 @@ final class NativeReceiver {
         let generation = self.generation
         do {
             let candidate = try NWListener(using: .tcp, on: port.flatMap(NWEndpoint.Port.init(rawValue:)) ?? .any)
-            if let airPlayIdentity {
-                let features = CarPlayInfo.features(audio: configuration.audioEnabled)
-                let txt = Self.airPlayTXTRecord(configuration: configuration, identity: airPlayIdentity,
-                                                features: features, port: port ?? configuration.port)
-                candidate.service = NWListener.Service(name: configuration.name, type: "_airplay._tcp", txtRecord: NWTXTRecord(txt))
-                candidate.serviceRegistrationUpdateHandler = { [weak self] change in
-                    self?.log(CWL("Bonjour 注册状态：{1}", [String(describing: change)]))
-                    // 新版 SDK 里 ServiceRegistrationChange 只有 .add / .remove，没有 .failed，
-                    // 直接对 case 做匹配会编译不过；这里改成看描述的兜底判断，兼容各版本。
-                    if String(describing: change).lowercased().contains("fail") {
-                        self?.log(CWL("系统未接受 Bonjour 注册（{1}），本机 CarPlay 连接会失败：请检查 App 是否声明了 _airplay._tcp 服务。",
-                                      [String(describing: change)]))
-                    }
-                }
-            }
+            // 同机 CarPlay 走 iAP2 0x4301 下发的 localIP:port 直连，不需要任何 Bonjour。
+            //
+            // 这里原本会发布 _airplay._tcp 和 _tds-carkit._tcp 两个服务。极核（唯一实车
+            // 验证能出画面的实现）在 listen() 里两个都不发，注释写的是「省略 Bonjour 可
+            // 避免 mDNSResponder IPC -65569」。多发一个 _airplay._tcp 的实际后果是：
+            // carplayd 会同时拿到 iAP2 给的端口和 mDNS 解析出的端口，两者在 7000 被占用
+            // 或 raPA 与实际监听端口不一致时会指向不同 socket，资源协商就停在控制会话，
+            // 视频流 SETUP 永远不来。跟随极核，彻底不发。
             listener = candidate
             candidate.stateUpdateHandler = { [weak self, weak candidate] state in
                 guard let self, let candidate, self.generation == generation, self.listener === candidate else { return }
@@ -408,17 +404,10 @@ final class NativeReceiver {
                 case .ready:
                     guard let actualPort = candidate.port?.rawValue else { self.fail(CWL("监听器未获得端口")); return }
                     self.log(CWL("原生 RTSP 监听器已在端口 {1} 就绪", [String(describing: actualPort)]))
-                    let advertiseDiscovery = self.airPlayIdentity != nil
                     DispatchQueue.main.async { [weak self] in
                         guard let self else { return }
-                        if advertiseDiscovery {
-                            let service = NetService(domain: "local.", type: ReceiverConfiguration.discoveryType,
-                                name: configuration.name, port: Int32(actualPort))
-                            service.setTXTRecord(NetService.data(fromTXTRecord: [
-                                "app": Data("TDSCarKit".utf8), "deviceid": Data(configuration.deviceID.utf8)]))
-                            self.discoveryService?.stop(); self.discoveryService = service; service.publish()
-                            self.onLog?(CWL("正在通过 {1} 发布 {2}", [String(describing: ReceiverConfiguration.discoveryType), String(describing: configuration.name)]))
-                        }
+                        // 与极核一致：同机 CarPlay 不发布任何 Bonjour（_airplay / _tds-carkit 都不发），
+                        // 只靠 iAP2 0x4301 下发的 localIP:port。见 listen() 顶部注释。
                         onReady?(actualPort)
                     }
                 case .failed(let error):

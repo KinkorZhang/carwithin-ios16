@@ -1,0 +1,101 @@
+name: Build IPA
+
+# CarWithin 1.0.12 · iOS 16 CarPlay 控制连接修复版
+# 在 GitHub 的 macOS runner 上编译，产物为未签名 IPA，下载后自行签名安装。
+#
+# 用法：
+#   1. 把本仓库推到 GitHub（公开或私有均可，公开仓库的 Actions 分钟数免费）
+#   2. Actions 页面 → Build IPA → Run workflow
+#   3. 跑完后在页面底部 Artifacts 里下载 CarWithin-ipa
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: 'Bundle ID'
+        required: false
+        default: 'com.hanlinzhou.SameDeviceCarPlayPoC'
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-14
+    timeout-minutes: 40
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 环境信息
+        run: |
+          xcodebuild -version
+          sw_vers
+          xcodebuild -showsdks | grep -i iphoneos || true
+
+      - name: 检查身份文件
+        run: |
+          if [ -d App/BundledIdentity ] && [ -n "$(ls -A App/BundledIdentity 2>/dev/null)" ]; then
+            echo "内置身份文件："
+            ls -l App/BundledIdentity
+          else
+            echo "::warning::App/BundledIdentity 为空，产物可以编译但连不上仪表"
+          fi
+
+      - name: 生成 Xcode 工程
+        env:
+          TDS_BUNDLE_IDENTIFIER: ${{ inputs.bundle_id }}
+          TDS_WIFI_ENTITLEMENTS: App/TDSCarKit.entitlements
+        run: |
+          python3 Tools/generate_project.py
+          ls TDSCarKit.xcodeproj
+
+      - name: 编译（arm64 Release，未签名）
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project TDSCarKit.xcodeproj \
+            -scheme TDSCarKit \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            -quiet \
+            build 2>&1 | tee build.log
+
+      - name: 编译失败时输出关键错误
+        if: failure()
+        run: |
+          echo "===== error: 行 ====="
+          grep -n "error:" build.log | head -60 || true
+          echo "===== 最后 80 行 ====="
+          tail -80 build.log || true
+
+      - name: 打包 IPA
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release-iphoneos/TDSCarKit.app"
+          test -d "$APP" || { echo "找不到 $APP"; exit 1; }
+          rm -rf "$APP/_CodeSignature"
+          rm -f "$APP/embedded.mobileprovision"
+          ls -l "$APP"
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build
+          zip -qry ../CarWithin-1.0.12-ios16-unsigned.ipa Payload
+          cd ..
+          ls -lh CarWithin-1.0.12-ios16-unsigned.ipa
+          unzip -l CarWithin-1.0.12-ios16-unsigned.ipa | head -20
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-ipa
+          path: |
+            CarWithin-1.0.12-ios16-unsigned.ipa
+            build.log
+          retention-days: 30

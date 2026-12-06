@@ -404,12 +404,9 @@ final class NativeReceiver {
                 case .ready:
                     guard let actualPort = candidate.port?.rawValue else { self.fail(CWL("监听器未获得端口")); return }
                     self.log(CWL("原生 RTSP 监听器已在端口 {1} 就绪", [String(describing: actualPort)]))
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self else { return }
-                        // 与极核一致：同机 CarPlay 不发布任何 Bonjour（_airplay / _tds-carkit 都不发），
-                        // 只靠 iAP2 0x4301 下发的 localIP:port。见 listen() 顶部注释。
-                        onReady?(actualPort)
-                    }
+                    // 与极核一致：同机 CarPlay 不发布任何 Bonjour（_airplay / _tds-carkit 都不发），
+                    // 只靠 iAP2 0x4301 下发的 localIP:port。见 listen() 顶部注释。
+                    DispatchQueue.main.async { onReady?(actualPort) }
                 case .failed(let error):
                     if port != nil, case .posix(.EADDRINUSE) = error {
                         self.log(CWL("端口 {1} 已被占用，正在申请可用端口", [String(describing: port!)]))

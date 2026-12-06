@@ -1,4 +1,4 @@
-#if os(iOS) && !targetEnvironment(macCatalyst)
+#if canImport(ActivityKit)
 import ActivityKit
 import Foundation
 

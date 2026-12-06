@@ -132,17 +132,17 @@ struct ReleaseHistoryView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text(release.name ?? "CarWithin \(release.version)")
-                                .foregroundStyle(.primary)
+                                .foregroundColor(.primary)
                             Spacer()
                             if ReleaseVersion(release.version) == ReleaseVersion(installed) {
-                                Text(CWL("当前安装")).foregroundStyle(.secondary).font(.caption)
+                                Text(CWL("当前安装")).foregroundColor(.secondary).font(.caption)
                             }
                             if release.tag_name == latestTag {
-                                Text(CWL("最新发布")).foregroundStyle(.blue).font(.caption)
+                                Text(CWL("最新发布")).foregroundColor(.blue).font(.caption)
                             }
                         }
                         if let date = release.published_at {
-                            Text(date, style: .date).font(.caption).foregroundStyle(.secondary)
+                            Text(date, style: .date).font(.caption).foregroundColor(.secondary)
                         }
                     }
                     .padding(.vertical, 4)
@@ -150,13 +150,13 @@ struct ReleaseHistoryView: View {
             }
             if let error {
                 Section {
-                    Text(error).foregroundStyle(.secondary)
+                    Text(error).foregroundColor(.secondary)
                     Button(CWL("重试")) { Task { await load() } }
                 }
             } else if loading {
                 HStack { Spacer(); ProgressView(); Spacer() }
             } else if releases.isEmpty {
-                Text(CWL("暂无公开版本")).foregroundStyle(.secondary)
+                Text(CWL("暂无公开版本")).foregroundColor(.secondary)
             } else if hasNext {
                 Button(CWL("加载更多")) { Task { await load() } }
             }
@@ -224,15 +224,15 @@ struct ReleaseDetailView: View {
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 10) {
                     Label(status, systemImage: automatic ? "arrow.down.circle" : "info.circle")
-                        .font(.subheadline.weight(.medium)).foregroundStyle(.blue)
-                    Text("CarWithin \(release.version)").font(.title2.bold())
+                        .font(.subheadline.weight(.medium)).foregroundColor(.blue)
+                    Text("CarWithin \(release.version)").font(.title2).fontWeight(.bold)
                     if let update = release.update {
-                        Text(CWL("发布构建 {1}", [String(describing: update.build)])).font(.subheadline).foregroundStyle(.secondary)
+                        Text(CWL("发布构建 {1}", [String(describing: update.build)])).font(.subheadline).foregroundColor(.secondary)
                     }
                     Text(CWL("当前安装 {1}（{2}）", [String(describing: installed), String(describing: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-")]))
-                        .font(.subheadline).foregroundStyle(.secondary)
+                        .font(.subheadline).foregroundColor(.secondary)
                     if let date = release.published_at {
-                        Text(date, style: .date).font(.subheadline).foregroundStyle(.secondary)
+                        Text(date, style: .date).font(.subheadline).foregroundColor(.secondary)
                     }
                 }
                 ReleaseNotesView(markdown: release.update?.localizedNotes() ?? release.body ?? CWL("此版本暂无更新说明。"))
@@ -248,16 +248,20 @@ struct ReleaseDetailView: View {
             .frame(maxWidth: 720, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
+        // overlay 不参与布局，需要给滚动内容留出底部按钮区的高度。
+        .padding(.bottom, 168)
         .background(Color(uiColor: .systemGroupedBackground))
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        // .safeAreaInset(edge:) 是 iOS 15.0+，但 overlay(alignment:) + 等量 padding 在
+        // iOS 15 全版本行为更稳，且不依赖 safeAreaInsets 的时序。
+        .overlay(alignment: .bottom) {
             VStack(spacing: 10) {
                 if !supportedOS {
                     Text(CWL("此版本需要 iOS {1} 或更高版本。", [String(describing: release.update?.minimumOSVersion ?? "")]))
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundColor(.secondary)
                 } else if let asset = release.ipa {
                     ReleaseDownloadView(asset: asset, canDownload: canDownload)
                 } else {
-                    Text(CWL("此版本暂无 IPA 附件。")).font(.footnote).foregroundStyle(.secondary)
+                    Text(CWL("此版本暂无 IPA 附件。")).font(.footnote).foregroundColor(.secondary)
                 }
                 if automatic {
                     Button(CWL("下次再说")) {
@@ -309,7 +313,7 @@ private struct ReleaseActionStyle: ButtonStyle {
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
             .frame(maxWidth: .infinity, minHeight: 50)
-            .foregroundStyle(kind == .primary ? Color.white : kind == .secondary ? Color.blue : Color.secondary)
+            .foregroundColor(kind == .primary ? Color.white : kind == .secondary ? Color.blue : Color.secondary)
             .background(kind == .primary ? Color.blue : kind == .secondary ? Color.blue.opacity(0.1) : Color.clear,
                         in: RoundedRectangle(cornerRadius: 14))
             .overlay {
@@ -350,9 +354,9 @@ private struct ReleaseDownloadView: View {
                     Label(CWL("保存到文件"), systemImage: "folder").frame(maxWidth: .infinity)
                 }.buttonStyle(ReleaseActionStyle(kind: .secondary))
                 Text(CWL("下载完成 · {1}", [String(describing: file.lastPathComponent)]))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundColor(.secondary)
                 if download.asset.sha256 == nil {
-                    Text(CWL("此历史版本未提供 SHA-256，已核对文件大小与格式。")).font(.caption).foregroundStyle(.secondary)
+                    Text(CWL("此历史版本未提供 SHA-256，已核对文件大小与格式。")).font(.caption).foregroundColor(.secondary)
                 }
             } else {
                 Button {
@@ -367,10 +371,10 @@ private struct ReleaseDownloadView: View {
                         .frame(maxWidth: .infinity)
                 }.buttonStyle(ReleaseActionStyle(kind: .primary))
                 Text(CWL("IPA 需自行签名安装；下载后可分享给签名工具或保存到文件。"))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundColor(.secondary)
             }
             if let error = download.error {
-                Text(error).foregroundStyle(.red).font(.footnote)
+                Text(error).foregroundColor(.red).font(.footnote)
             }
         }
         .sheet(isPresented: $sharing) {
@@ -379,6 +383,7 @@ private struct ReleaseDownloadView: View {
         .sheet(isPresented: $exporting) {
             if let file = download.file { ReleaseExportSheet(file: file) }
         }
+        // iOS 16 起 onChange 才是 (新值, 旧值) 双参版本；iOS 15 只认单参闭包。
         .onChange(of: download.file) { file in
             if file != nil { sharing = true }
         }

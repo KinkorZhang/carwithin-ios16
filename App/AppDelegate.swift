@@ -1,5 +1,6 @@
 import UIKit
-#if !targetEnvironment(macCatalyst)
+// AppIntents 在 iOS 16 才有，必须 canImport 保护 + 弱链接，否则 iOS 15 启动即崩。
+#if canImport(AppIntents) && !targetEnvironment(macCatalyst)
 import AppIntents
 
 @available(iOS 16.0, *)

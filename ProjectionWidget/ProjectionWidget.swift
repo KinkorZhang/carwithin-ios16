@@ -68,11 +68,27 @@ struct ProjectionWidget: Widget {
     }
 }
 #else
+// iOS 15 / macOS：没有 ActivityKit，提供一个静态占位 Widget，
+// 保证扩展仍有 @main 入口，避免低版本系统上因符号缺失而崩溃。
 import SwiftUI
 import WidgetKit
 
 @main
-struct ProjectionWidget: Widget {
-    var body: some WidgetConfiguration { EmptyWidgetConfiguration() }
+struct ProjectionWidgetPlaceholder: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "ProjectionWidgetPlaceholder", provider: PlaceholderProvider()) { _ in
+            EmptyView()
+        }
+        .configurationDisplayName("CarWithin")
+        .description("CarPlay projection status")
+    }
+}
+
+struct PlaceholderProvider: TimelineProvider {
+    func placeholder(in context: Context) -> Date { Date() }
+    func getSnapshot(in context: Context, completion: @escaping (Date) -> Void) { completion(Date()) }
+    func getTimeline(in context: Context, completion: @escaping (Timeline<Date>) -> Void) {
+        completion(Timeline(entries: [Date()], policy: .never))
+    }
 }
 #endif

@@ -1,4 +1,7 @@
-#if os(iOS) && !targetEnvironment(macCatalyst)
+// ActivityKit 在 iOS 16.1 才有。这里用 canImport + @available 保护，
+// 并且必须让链接器弱链接该框架（OTHER_LDFLAGS 加 -weak_framework ActivityKit），
+// 否则 iOS 15 上 dyld 找不到符号会在启动阶段直接闪退。
+#if canImport(ActivityKit)
 import ActivityKit
 #endif
 import UIKit
@@ -1785,9 +1788,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         navigationController?.setNavigationBarHidden(true, animated: false)
         setNeedsStatusBarAppearanceUpdate(); setNeedsUpdateOfHomeIndicatorAutoHidden()
         if UIDevice.current.userInterfaceIdiom == .pad {
-            setNeedsUpdateOfSupportedInterfaceOrientations()
-            view.window?.windowScene?.requestGeometryUpdate(.iOS(interfaceOrientations: supportedInterfaceOrientations)) { [weak self] _ in
-                self?.log(CWL("请把 iPad 旋转到所选方向以获得全屏画面"))
+            if #available(iOS 16.0, *) {
+                setNeedsUpdateOfSupportedInterfaceOrientations()
+                view.window?.windowScene?.requestGeometryUpdate(.iOS(interfaceOrientations: supportedInterfaceOrientations)) { [weak self] _ in
+                    self?.log(CWL("请把 iPad 旋转到所选方向以获得全屏画面"))
+                }
+            } else {
+                // iOS 15 没有 requestGeometryUpdate，沿用旧的强制旋转方式。
+                UIDevice.current.setValue(supportedInterfaceOrientations == .portrait ? UIInterfaceOrientation.portrait.rawValue
+                                          : UIInterfaceOrientation.landscapeRight.rawValue, forKey: "orientation")
+                UIViewController.attemptRotationToDeviceOrientation()
             }
         }
     }
@@ -1853,7 +1863,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             fullscreenContainer = nil
             restoreInlineVideoSurface()
             navigationController?.setNavigationBarHidden(false, animated: false)
-            setNeedsUpdateOfSupportedInterfaceOrientations()
+            if #available(iOS 16.0, *) { setNeedsUpdateOfSupportedInterfaceOrientations() }
             setNeedsStatusBarAppearanceUpdate()
             setNeedsUpdateOfHomeIndicatorAutoHidden()
             view.layoutIfNeeded()
@@ -3419,12 +3429,15 @@ extension ReceiverViewController {
         let history = ReleaseHistoryView(installed: installedAppVersion, canDownload: { [weak self] in
             self?.running == false && UIApplication.shared.applicationState == .active
         })
-        let controller = UIHostingController(rootView: NavigationStack {
+        // NavigationStack 是 iOS 16 才有的容器，iOS 15 上 dyld 找不到符号会直接闪退。
+        // NavigationView 在 iOS 16+ 仍然可用，统一用它。
+        let controller = UIHostingController(rootView: NavigationView {
             history.toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(CWL("完成")) { [weak self] in self?.updateSheet?.dismiss(animated: true) }
                 }
             }
+            .navigationViewStyle(.stack)
         })
         presentReleaseController(controller, automatic: false)
     }
@@ -3437,14 +3450,21 @@ extension ReceiverViewController {
             }, automatic: automatic, close: { [weak self] in
                 self?.updateSheet?.dismiss(animated: true)
             })
-        presentReleaseController(UIHostingController(rootView: NavigationStack { details }), automatic: automatic)
+        presentReleaseController(UIHostingController(rootView: NavigationView {
+            details.navigationViewStyle(.stack)
+        }), automatic: automatic)
     }
 
     private func presentReleaseController(_ controller: UIViewController, automatic: Bool) {
         let presenter = settingsNavigation ?? self
         guard presenter.presentedViewController == nil else { return }
         controller.modalPresentationStyle = .pageSheet
-        controller.sheetPresentationController?.detents = [.large()]
+        // detents 是 iOS 15.0+，但低版本 pageSheet 的默认高度就是大尺寸，
+        // 这里只在确实有 sheetPresentationController 时设置。
+        if let sheet = controller.sheetPresentationController {
+            sheet.detents = [.large()]
+            sheet.prefersGrabberVisible = true
+        }
         updateSheet = controller
         updateSheetAutomatic = automatic
         controller.presentationController?.delegate = self

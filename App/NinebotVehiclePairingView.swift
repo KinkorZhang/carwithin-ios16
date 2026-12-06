@@ -128,16 +128,16 @@ struct NinebotVehiclePairingView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(headerTitle)
                             .font(.headline)
-                            .foregroundStyle(.primary)
+                            .foregroundColor(.primary)
                         Text(headerSubtitle)
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundColor(.secondary)
                     }
                     Spacer(minLength: 4)
                     if locked {
                         Image(systemName: "lock.fill")
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundColor(.secondary)
                             .accessibilityLabel(CWL("已锁定"))
                     }
                 }
@@ -192,7 +192,7 @@ struct NinebotVehiclePairingView: View {
             statusIndicator(tint: tint)
             Text(connection.status)
                 .font(isReady ? .subheadline.weight(.semibold) : .footnote)
-                .foregroundStyle(isReady ? tint : isAlert ? tint : Color.primary)
+                .foregroundColor(isReady ? tint : isAlert ? tint : Color.primary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
@@ -211,23 +211,24 @@ struct NinebotVehiclePairingView: View {
     @ViewBuilder
     private func statusIndicator(tint: Color) -> some View {
         if isWorkingPhase {
+            // .tint(_:) 是 iOS 16 才有的修饰符，iOS 15 上会因找不到符号直接崩溃。
             ProgressView()
                 .controlSize(.small)
-                .tint(tint)
+                .progressViewStyle(CircularProgressViewStyle(tint: tint))
         } else if connection.readyForButtonPress || connection.phase == .active {
             Image(systemName: "checkmark.circle.fill")
                 .font(.body)
-                .foregroundStyle(tint)
+                .foregroundColor(tint)
                 .accessibilityHidden(true)
         } else if connection.canBeginPairing {
             Image(systemName: "hand.tap.fill")
                 .font(.body)
-                .foregroundStyle(tint)
+                .foregroundColor(tint)
                 .accessibilityHidden(true)
         } else if connection.phase == .failed || connection.phase == .unavailable {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.body)
-                .foregroundStyle(tint)
+                .foregroundColor(tint)
                 .accessibilityHidden(true)
         } else {
             Circle()
@@ -247,10 +248,10 @@ struct NinebotVehiclePairingView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(CWL("暂无已配对车辆"))
                             .font(.body)
-                            .foregroundStyle(.secondary)
+                            .foregroundColor(.secondary)
                         Text(CWL("在下方扫描并选择车辆完成首次配对"))
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundColor(.secondary)
                     }
                 }
                 .padding(.vertical, 2)
@@ -296,11 +297,11 @@ struct NinebotVehiclePairingView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(CWL("一键重新配对（按 P 键）"))
                                     .font(.body)
-                                    .foregroundStyle(.primary)
+                                    .foregroundColor(.primary)
                                 if let selected = connection.garage.selected {
                                     Text(CWL("重新配对 {1}，无需删除重扫", [selected.name]))
                                         .font(.footnote)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundColor(.secondary)
                                 }
                             }
                             Spacer(minLength: 4)
@@ -337,10 +338,10 @@ struct NinebotVehiclePairingView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(CWL("停止扫描"))
                                 .font(.body)
-                                .foregroundStyle(.primary)
+                                .foregroundColor(.primary)
                             Text(CWL("正在搜索附近九号车辆…"))
                                 .font(.footnote)
-                                .foregroundStyle(.secondary)
+                                .foregroundColor(.secondary)
                         }
                         Spacer(minLength: 4)
                         ProgressView()
@@ -357,7 +358,7 @@ struct NinebotVehiclePairingView: View {
                                           color: connection.canScan ? .systemBlue : .systemGray)
                         Text(CWL("扫描附近车辆"))
                             .font(.body)
-                            .foregroundStyle(connection.canScan ? Color.primary : Color.secondary)
+                            .foregroundColor(connection.canScan ? Color.primary : Color.secondary)
                         Spacer(minLength: 4)
                     }
                     .padding(.vertical, 2)
@@ -370,7 +371,7 @@ struct NinebotVehiclePairingView: View {
                 if connection.isScanning && connection.devices.isEmpty {
                     Text(CWL("暂未发现附近车辆，请确保车辆已通电并靠近车头。"))
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundColor(.secondary)
                 } else {
                     ForEach(connection.devices) { device in
                         Button {
@@ -382,16 +383,16 @@ struct NinebotVehiclePairingView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(device.name)
                                         .font(.body)
-                                        .foregroundStyle(device.isConnectable ? Color.primary : Color.secondary)
+                                        .foregroundColor(device.isConnectable ? Color.primary : Color.secondary)
                                     Text(device.detail)
                                         .font(.footnote)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundColor(.secondary)
                                 }
                                 Spacer(minLength: 4)
                                 if device.isConnectable {
                                     Text(CWL("连接"))
                                         .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(Color.accentColor)
+                                        .foregroundColor(Color.accentColor)
                                 }
                             }
                             .padding(.vertical, 2)
@@ -442,18 +443,18 @@ struct NinebotVehiclePairingView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.body)
-                        .foregroundStyle(.primary)
+                        .foregroundColor(.primary)
                     if let subtitle {
                         Text(subtitle)
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundColor(.secondary)
                     }
                 }
                 Spacer(minLength: 4)
                 if selected {
                     Image(systemName: "checkmark")
                         .font(.body.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundColor(Color.accentColor)
                         .accessibilityHidden(true)
                 }
             }
@@ -470,10 +471,10 @@ struct NinebotVehiclePairingView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
                     .font(.body)
-                    .foregroundStyle(.primary)
+                    .foregroundColor(.primary)
                 Text(description)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -491,11 +492,11 @@ struct NinebotVehicleDiagnosticsLogView: View {
                 if connection.debugLogs.isEmpty {
                     Text(CWL("暂无九号蓝牙日志。"))
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundColor(.secondary)
                 } else {
                     Text(connection.debugLogs.joined(separator: "\n"))
                         .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .foregroundColor(.secondary)
                         .textSelection(.enabled)
                 }
             } header: {
@@ -516,7 +517,7 @@ struct NinebotVehicleDiagnosticsLogView: View {
                                               color: copiedLogs ? .systemGreen : .systemBlue)
                             Text(copiedLogs ? CWL("已复制蓝牙日志") : CWL("复制蓝牙日志"))
                                 .font(.body)
-                                .foregroundStyle(.primary)
+                                .foregroundColor(.primary)
                             Spacer(minLength: 4)
                         }
                         .padding(.vertical, 2)
@@ -530,7 +531,7 @@ struct NinebotVehicleDiagnosticsLogView: View {
                             SettingsIconBadge(symbol: "trash.fill", color: .systemRed)
                             Text(CWL("清空蓝牙日志"))
                                 .font(.body)
-                                .foregroundStyle(.red)
+                                .foregroundColor(.red)
                             Spacer(minLength: 4)
                         }
                         .padding(.vertical, 2)
@@ -558,7 +559,7 @@ private struct SettingsIconBadge: View {
                 .fill(Color(uiColor: color))
             Image(systemName: symbol)
                 .font(.system(size: symbolSize, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundColor(.white)
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
@@ -598,7 +599,7 @@ private struct PairingActionButtonStyle: ButtonStyle {
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .foregroundStyle(foregroundColor)
+            .foregroundColor(foregroundColor)
             .background(backgroundColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .opacity(configuration.isPressed ? 0.65 : 1)

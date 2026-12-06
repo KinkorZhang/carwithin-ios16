@@ -3095,7 +3095,9 @@ extension ReceiverViewController {
         guard offersInstrumentQRImport else { return [] }
         var rows: [SettingsRow] = []
         #if !targetEnvironment(macCatalyst)
-        if DataScannerViewController.isSupported {
+        // DataScannerViewController 是 iOS 16 才有的 VisionKit API，iOS 15 上不显示该入口，
+        // 仍可用下方的「粘贴仪表二维码原文」。
+        if #available(iOS 16.0, *), DataScannerViewController.isSupported {
             rows.append(.action(CWL("扫码仪表二维码（实验）"), icon: ("qrcode.viewfinder", .systemBlue)) { [unowned self] in
                 self.scanInstrumentQR()
             })
@@ -3108,6 +3110,7 @@ extension ReceiverViewController {
     }
 
     #if !targetEnvironment(macCatalyst)
+    @available(iOS 16.0, *)
     private func scanInstrumentQR() {
         guard offersInstrumentQRImport else { return }
         let output = outputMode
@@ -4778,6 +4781,9 @@ extension ReceiverViewController: PHPickerViewControllerDelegate {
 }
 
 #if !targetEnvironment(macCatalyst)
+// VisionKit 的 DataScannerViewController 在 iOS 16 才有。iOS 15 上不编译这个类，
+// 相关入口也不会出现，用户改用「粘贴仪表二维码原文」。
+@available(iOS 16.0, *)
 private final class InstrumentQRScannerViewController: UIViewController, DataScannerViewControllerDelegate {
     private let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])],
                                                     isGuidanceEnabled: true)

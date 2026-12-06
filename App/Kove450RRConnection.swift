@@ -40,11 +40,10 @@ final class Kove450RRConnection: @unchecked Sendable {
         }
     }
 
-    private static let clockOrigin = ContinuousClock.now
-    static var elapsed: TimeInterval {
-        let parts = clockOrigin.duration(to: .now).components
-        return Double(parts.seconds) + Double(parts.attoseconds) / 1e18
-    }
+    // ContinuousClock 是 iOS 16 才有的类型，iOS 15 编译不过。这里只需要一个
+    // 单调递增的秒级时间差，用 Date 即可，语义等价。
+    private static let clockOrigin = Date()
+    static var elapsed: TimeInterval { Date().timeIntervalSince(clockOrigin) }
 
     private let condition = NSCondition()
     private var control: TailingSocket?, video: TailingSocket?

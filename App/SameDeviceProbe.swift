@@ -28,6 +28,13 @@ final class SameDeviceProbe {
     private var retryCount = 0
     /// 重发 0x4301 时屏蔽「发送 iAP2 消息」日志，避免刷屏。
     private var suppressSendLog = false
+    /// 0x4301 发出后 45 秒内没有控制连接时的复查计时器（每秒一次，静默）。
+    /// 注意：不能在这里调用 finish()/stop()——那会把整个配件会话拆掉，
+    /// 之后再来的控制连接就没人接，画面也就起不来。这里只做提醒。
+    private var controlWatchdog: DispatchSourceTimer?
+    private var controlWarningLogged = false
+    private var controlConnectAt: Date?
+    private var didReportControlLate = false
     var onLog: ((String) -> Void)?
     var onFinished: ((String) -> Void)?
     var onStage: ((String) -> Void)?
@@ -61,12 +68,12 @@ final class SameDeviceProbe {
                 guard let self, self.active, self.generation == run else { return }
                 if !self.requested {
                     self.finish(CWL("配件识别已完成，iPhone 尚未允许启动 CarPlay。"))
-                } else if self.expectsLocalControl && !self.controlConnected {
-                    let ip = ReceiverConfiguration.wifiIPv4Address() ?? CWL("未知")
-                    let bssid = ReceiverConfiguration.wifiBSSID() ?? CWL("未取得")
-                    self.finish(CWL("未收到 CarPlay 控制连接（已发 {1} 次启动请求）。请检查 Wi-Fi 名称和密码；本机地址 {2}，BSSID {3}。兼容信道通常可保持默认值。",
-                                    [String(describing: self.retryCount + 1), String(describing: ip), String(describing: bssid)]))
                 }
+                // 不再在 45 秒时拆会话：控制连接晚到是正常的（iPhone 要先启动
+                // CarPlay 进程、再连 RTSP），之前在这里 stop() 会直接把会话干掉，
+                // 表现为「请求已发、连接一直不来」，而随后浏览器投屏却一切正常。
+                // 现在只做一次性提醒，会话保持存活，连接一到照样接上。
+                self.startControlWatchdog(configuration, run: run)
             }
         } catch { finish(CWL("本机传输失败：{1}", [String(describing: error.localizedDescription)])) }
     }
@@ -75,12 +82,49 @@ final class SameDeviceProbe {
         identity = nil; configuration = nil; messageBytes = Data(); sequence = 0x10; acknowledgement = 0
         session = 1; lastPayloadSequence = nil; linked = false; authenticated = false; identified = false; requested = false; controlConnected = false
         retryTimer?.cancel(); retryTimer = nil; retryCount = 0; suppressSendLog = false
+        controlWatchdog?.cancel(); controlWatchdog = nil; controlWarningLogged = false
+        controlConnectAt = nil; didReportControlLate = false
     }
     func didConnectControl() {
         guard active else { return }
         controlConnected = true
         retryTimer?.cancel(); retryTimer = nil
+        controlWatchdog?.cancel(); controlWatchdog = nil
+        controlConnectAt = Date()
+        if controlWarningLogged && !didReportControlLate {
+            didReportControlLate = true
+            stage(CWL("控制连接比预期晚到，但已成功建立，会话继续"))
+        }
         stage(CWL("CarPlay 控制连接已建立，正在协商会话"))
+    }
+
+    /// 45 秒后仍没有控制连接时的静默复查：只提醒一次，绝不拆会话。
+    /// 一旦连接建立，didConnectControl() 会立刻取消这个计时器。
+    private func startControlWatchdog(_ configuration: ReceiverConfiguration, run: UUID) {
+        guard expectsLocalControl, controlWatchdog == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: 1.0)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.active, self.generation == run else { return }
+            if self.controlConnected {
+                self.controlWatchdog?.cancel(); self.controlWatchdog = nil; return
+            }
+            // 控制连接随时可能晚到，这里继续低频重发 0x4301（静默），提高命中率。
+            if self.retryCount < 300 {
+                self.retryCount += 1
+                self.suppressSendLog = true
+                defer { self.suppressSendLog = false }
+                try? self.requestSession(configuration)
+            }
+            guard !self.controlWarningLogged else { return }
+            self.controlWarningLogged = true
+            let ip = ReceiverConfiguration.wifiIPv4Address() ?? CWL("未知")
+            let bssid = ReceiverConfiguration.wifiBSSID() ?? CWL("未取得")
+            self.onLog?(CWL("已等待 {1} 秒仍未收到控制连接（已发 {2} 次启动请求），会话保持不中断，继续等待。本机地址 {3}，BSSID {4}。",
+                            [String(describing: 45), String(describing: self.retryCount + 1), String(describing: ip), String(describing: bssid)]))
+        }
+        controlWatchdog = timer
+        timer.resume()
     }
     private func requestSession(_ configuration: ReceiverConfiguration) throws {
         let wifi = try AccessoryMessages.WiFi(ssid: configuration.ssid, password: configuration.password, channel: configuration.wifiChannel)

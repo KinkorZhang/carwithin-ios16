@@ -32,17 +32,24 @@ enum CarPlayInfo {
         var view = area; var safe = area; safe["drawUIOutsideSafeArea"] = true; view["safeArea"] = safe
         let widthPhysical = config.widthPhysicalMM
         let heightPhysical = max(1, Int((Double(widthPhysical) * Double(config.height) / Double(config.width)).rounded()))
+        // iOS 16 只在 display 声明了 initialVideoStreams 时才认为这块屏「一开始就该有视频」，
+        // 否则它会停在控制会话里等触发，视频 SETUP 迟迟不来（表现就是控制全通、画面不出）。
+        let initialStream: [String: Any] = ["originXPixels": drawn.x, "originYPixels": drawn.y,
+                                            "zIndex": 0, "uuid": displayID]
         let display: [String: Any] = ["uuid": displayID, "type": 110, "maxFPS": sanitizedFPS(config.maxFPS),
             "widthPixels": config.width, "heightPixels": config.height,
             "widthPhysical": widthPhysical, "heightPhysical": heightPhysical,
             "features": displayFeatureHighFidelityTouch | displayFeatureKnobs, "primaryInputDevice": 1,
             // 0 = automatic; the live day/night state follows with setNightMode.
             "uiAppearanceMode": 0, "uiAppearanceSetting": 0, "mapAppearanceMode": 0, "mapAppearanceSetting": 0,
+            "initialVideoStreams": [initialStream],
             "viewAreas": [view], "initialViewArea": 0]
         let resource: [String: Any] = ["resourceID": 1, "transferType": 1, "transferPriority": 100,
             "takeConstraint": 100, "borrowConstraint": 100, "unborrowConstraint": 100]
         var resources = [resource]
-        if config.audioEnabled { var audio = resource; audio["resourceID"] = 2; resources.append(audio) }
+        // 音频 resource 常量保留：能力表里没有它，iOS 16 会停在控制会话、永不发起视频流 SETUP。
+        // 这里只保留能力位，是否真的建音频流仍由下面的 audioEnabled 决定。
+        var audioResource = resource; audioResource["resourceID"] = 2; resources.append(audioResource)
         let modes: [String: Any] = ["resources": resources, "appStates": [
             ["appStateID": 2, "state": false], ["appStateID": 1, "speechMode": -1], ["appStateID": 3, "state": false]]]
         let hidDevices = [

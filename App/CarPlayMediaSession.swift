@@ -96,7 +96,8 @@ final class CarPlayMediaSession {
                     throw ProtocolError.malformed(CWL("不支持的媒体流类型 {1}", [String(describing: type)]))
                 }
                 guard eventListener != nil else { throw ProtocolError.malformed(CWL("初始 SETUP 前请求了屏幕流")) }
-                replies.append(["type": 110, "dataPort": try setupScreen(connectionID.uint64Value)])
+                replies.append(["type": 110, "dataPort": try setupScreen(connectionID.uint64Value),
+                                "streamConnectionID": connectionID])
             }
             response["streams"] = replies
         } else {

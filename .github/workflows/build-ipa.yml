@@ -1,6 +1,6 @@
 name: Build IPA
 
-# CarWithin 1.0.12 · iOS 16 CarPlay 控制连接修复版
+# CarWithin 1.0.10 · iOS 16 视频流补丁版（Build 27）
 # 在 GitHub 的 macOS runner 上编译，产物为未签名 IPA，下载后自行签名安装。
 #
 # 用法：
@@ -37,7 +37,7 @@ jobs:
           # 仓库里不放身份文件（含私钥，不能进公开仓库），构建时从 Release 资产拉取。
           if [ ! -f App/BundledIdentity/private.x963 ]; then
             mkdir -p App/BundledIdentity
-            base="https://github.com/${{ github.repository }}/releases/download/identity-1.0.12"
+            base="https://github.com/${{ github.repository }}/releases/download/identity-1.0.10"
             for f in certificate.p7b leaf.cer private.x963; do
               curl -fsSL "$base/$f" -o "App/BundledIdentity/$f" || { echo "::error::下载 $f 失败"; exit 1; }
             done
@@ -105,16 +105,16 @@ jobs:
           mkdir -p build/Payload
           cp -R "$APP" build/Payload/
           cd build
-          zip -qry ../CarWithin-1.0.12-ios16-unsigned.ipa Payload
+          zip -qry ../CarWithin-1.0.10-ios16-video-unsigned.ipa Payload
           cd ..
-          ls -lh CarWithin-1.0.12-ios16-unsigned.ipa
-          unzip -l CarWithin-1.0.12-ios16-unsigned.ipa | head -20
+          ls -lh CarWithin-1.0.10-ios16-video-unsigned.ipa
+          unzip -l CarWithin-1.0.10-ios16-video-unsigned.ipa | head -20
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
           name: CarWithin-ipa
           path: |
-            CarWithin-1.0.12-ios16-unsigned.ipa
+            CarWithin-1.0.10-ios16-video-unsigned.ipa
             build.log
           retention-days: 30

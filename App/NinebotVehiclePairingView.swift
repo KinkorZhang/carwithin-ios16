@@ -200,12 +200,11 @@ struct NinebotVehiclePairingView: View {
         .padding(.horizontal, 12)
         .background(tint.opacity(isReady ? 0.16 : 0.10),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-            if isReady {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(tint.opacity(0.35), lineWidth: 1)
-            }
-        }
+        // iOS 15 的 ViewBuilder 没有 buildIf，闭包 overlay 里不能写 if。
+        .overlay(isReady
+                 ? AnyView(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                     .strokeBorder(tint.opacity(0.35), lineWidth: 1))
+                 : AnyView(EmptyView()))
     }
 
     @ViewBuilder

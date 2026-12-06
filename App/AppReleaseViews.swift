@@ -253,7 +253,9 @@ struct ReleaseDetailView: View {
         .background(Color(uiColor: .systemGroupedBackground))
         // .safeAreaInset(edge:) 是 iOS 15.0+，但 overlay(alignment:) + 等量 padding 在
         // iOS 15 全版本行为更稳，且不依赖 safeAreaInsets 的时序。
-        .overlay(alignment: .bottom) {
+        // overlay(alignment:) 的闭包重载在 iOS 15 上需要 buildIf（iOS 16 才有），
+        // 改为 overlay(View, alignment:) 重载，内部仍可用 ViewBuilder 的条件分支。
+        .overlay(
             VStack(spacing: 10) {
                 if !supportedOS {
                     Text(CWL("此版本需要 iOS {1} 或更高版本。", [String(describing: release.update?.minimumOSVersion ?? "")]))
@@ -280,8 +282,9 @@ struct ReleaseDetailView: View {
             .frame(maxWidth: 720)
             .frame(maxWidth: .infinity)
             .background(Color(uiColor: .systemGroupedBackground))
-            .overlay(alignment: .top) { Divider() }
-        }
+            .overlay(Divider(), alignment: .top),
+            alignment: .bottom
+        )
         .navigationTitle(automatic ? CWL("版本更新") : CWL("版本详情"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -316,11 +319,11 @@ private struct ReleaseActionStyle: ButtonStyle {
             .foregroundColor(kind == .primary ? Color.white : kind == .secondary ? Color.blue : Color.secondary)
             .background(kind == .primary ? Color.blue : kind == .secondary ? Color.blue.opacity(0.1) : Color.clear,
                         in: RoundedRectangle(cornerRadius: 14))
-            .overlay {
-                if kind == .outline {
-                    RoundedRectangle(cornerRadius: 14).strokeBorder(Color.secondary.opacity(0.3), lineWidth: 1)
-                }
-            }
+            // iOS 15 的 ViewBuilder 没有 buildIf，闭包形式的 overlay 里不能写 if，
+            // 改用 overlay(View) 重载 + EmptyView 兜底。
+            .overlay(kind == .outline
+                     ? AnyView(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.secondary.opacity(0.3), lineWidth: 1))
+                     : AnyView(EmptyView()))
             .contentShape(RoundedRectangle(cornerRadius: 14))
             .opacity(configuration.isPressed ? 0.65 : 1)
     }

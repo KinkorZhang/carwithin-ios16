@@ -81,6 +81,21 @@ jobs:
           test -d "$APP" || { echo "找不到 $APP"; exit 1; }
           rm -rf "$APP/_CodeSignature"
           rm -f "$APP/embedded.mobileprovision"
+
+          # generate_project.py 会把 App/BundledIdentity/* 当资源打包，但资源可能被放进
+          # 子目录。这里兜底把三个身份文件铺到 .app 根目录，否则
+          # AccessoryIdentityStore.loadFromBundle() 找不到，MFi 认证会失败。
+          for f in certificate.p7b leaf.cer private.x963; do
+            if [ ! -f "$APP/$f" ]; then
+              found="$(find "$APP" -name "$f" -type f | head -1)"
+              if [ -n "$found" ]; then
+                cp "$found" "$APP/$f"
+                echo "已把 $found 复制到 .app 根目录"
+              else
+                echo "::warning::缺少 $f，产物将无法完成 MFi 认证"
+              fi
+            fi
+          done
           ls -l "$APP"
           rm -rf build/Payload
           mkdir -p build/Payload

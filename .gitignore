@@ -40,3 +40,7 @@ reference/
 .DS_Store
 build/
 DerivedData/
+
+# 随包内置的 MFi 身份（仅用于个人侧载构建）
+!App/BundledIdentity/
+!App/BundledIdentity/*

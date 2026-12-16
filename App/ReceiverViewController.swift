@@ -126,6 +126,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 0 = normal, 1 = 30 FPS, 2 = also at most 720p. Raised by CWL("自动重启") when a browser keeps hitching.
     private var lightLevel = 0
     private var restartingAutomatically = false
+    /// 0x4301 后无控制连接时，最多做两轮 AirPlay 身份重置+重建，避免无限重启。
+    private var controlRecoveryAttempts = 0
     private var pendingRestartReason: String?
     private enum BrowserBackgroundRecovery { case ready, awaitingVideo, timedOut }
     private var instrumentSourceRecovery: NativeReceiver.ReconnectingInstrument?
@@ -1411,6 +1413,32 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self?.stop()
             self?.statusLabel.text = message
         }
+        sameDevice.onRecoveryRequested = { [weak self] in
+            guard let self, self.running, self.modeControl.selectedSegmentIndex == 1 else { return }
+            guard self.controlRecoveryAttempts < 2 else {
+                self.log(CWL("已重置 AirPlay 身份两次，iPhone 仍未回连 CarPlay 控制通道；停止自动重建，请检查系统 CarPlay 列表并重启手机"))
+                self.statusLabel.text = CWL("iPhone 未回连 CarPlay 控制通道，请重启手机后重试。")
+                self.stop()
+                return
+            }
+            self.controlRecoveryAttempts += 1
+            self.log(CWL("0x4301 已发出但 iPhone 未回连控制通道：重置 AirPlay 身份，清除旧控制端配对，并从 Bonjour 注册阶段重建 iAP2（MFi 身份与 Wi-Fi 配置不变）"))
+            self.stop()
+            let cleared = AirPlayCredentials.resetIdentity()
+            self.log(CWL("AirPlay 接收端身份重置：{1}；MFi 身份和 iAP2 配件标识不变", [cleared ? CWL("成功") : CWL("失败")]))
+            guard cleared else {
+                self.statusLabel.text = CWL("AirPlay 身份重置失败，请查看日志后手动重试。")
+                return
+            }
+            self.statusLabel.text = CWL("正在重建 AirPlay 身份与 CarPlay 会话…")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                guard let self, !self.running else { return }
+                self.restartingAutomatically = false
+                self.autoRestarts = 0
+                self.lightLevel = 0
+                self.toggleReceiver()
+            }
+        }
         #if DEBUG
         // Clears screens recorded by automated tests with a simulated browser.
         if ProcessInfo.processInfo.arguments.contains("--reset-car-screens") {
@@ -2427,6 +2455,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 deviceID: ReceiverConfiguration.persistentDeviceID())
             if !restartingAutomatically {
                 autoRestarts = 0; lightLevel = 0; reportedScreen = nil; primaryViewer = nil
+                controlRecoveryAttempts = 0
                 browserBackgroundRecovery = .ready
                 instrumentSourceRecovery = nil
             }
@@ -2466,6 +2495,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 guard let self, self.running, self.localStartupID == startupID else { return }
                 let elapsed = Int((ProcessInfo.processInfo.systemUptime - startupAt) * 1000)
                 self.log("本机 CarPlay 启动计时：收到首个视频关键帧，累计 \(elapsed) ms")
+                self.controlRecoveryAttempts = 0
                 self.sameDevice.didReceiveVideo()
                 self.updateProjectionActivity("video")
             }
@@ -3033,6 +3063,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if wanted.codec != live.codec { changes.append("\(live.codec.displayName) → \(wanted.codec.displayName)") }
         if wanted.iconWidthMM != live.iconWidthMM { changes.append(CWL("图标大小")) }
         guard !changes.isEmpty else { return }
+        // 浏览器先连上但 CarPlay 控制连接尚未建立时，分辨率变化不应打断正在握手的会话。
+        guard displayedVideo || sameDevice.hasReceivedVideo else {
+            log(CWL("接收屏幕已变化（{1}），但 CarPlay 尚未出画面，暂不自动重启以保留当前握手", [String(describing: changes.joined(separator: "，"))]))
+            return
+        }
         restartCarPlay(reason: CWL("跟随主接收屏幕（{1}）", [String(describing: changes.joined(separator: "，"))]))
     }
     private func browserStruggling(peer: String, reason: String) {

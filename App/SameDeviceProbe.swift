@@ -17,6 +17,7 @@ final class SameDeviceProbe {
     private var configuration: ReceiverConfiguration?
     private var messageBytes = Data()
     private var requested = false
+    private var recoveryScheduled = false
     private var milestone: CarPlayMediaSession.StartupMilestone?
     private var controlVerified = false
     private var receivedVideo = false
@@ -31,6 +32,11 @@ final class SameDeviceProbe {
     var onLog: ((String) -> Void)?
     var onFinished: ((String) -> Void)?
     var onStage: ((String) -> Void)?
+    /// 0x4301 已发出但 iPhone 始终没有回连控制通道时，请求上层清理 AirPlay 身份并从 Bonjour 阶段完整重建会话。
+    var onRecoveryRequested: (() -> Void)?
+
+    var controlConnectionVerified: Bool { controlVerified }
+    var hasReceivedVideo: Bool { receivedVideo }
 
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, expectsLocalControl: Bool = true) {
         stop(); active = true; self.identity = identity; self.configuration = configuration
@@ -88,6 +94,7 @@ final class SameDeviceProbe {
         active = false; generation = UUID(); transport.stop(); transport.onData = nil; parser = IAP2Parser()
         identity = nil; configuration = nil; messageBytes = Data(); sequence = 0x10; acknowledgement = 0
         session = 1; lastPayloadSequence = nil; linked = false; authenticated = false; identified = false; requested = false; controlVerified = false; receivedVideo = false
+        recoveryScheduled = false
         milestone = nil
         bonjourReady = false; bonjourAt = nil; pendingStart = nil; delayScheduled = false
     }
@@ -176,6 +183,16 @@ final class SameDeviceProbe {
                     self.onLog?(CWL("已等 {1} 秒仍无控制连接；本机 IPv4：{2}",
                         [String(format: "%.1f", delay), addresses.isEmpty ? CWL("无") : addresses.joined(separator: "、")]))
                 }
+            }
+            // 仅重发 0x4301 不足以让 iOS 放弃旧的 CarPlay 会话。
+            // 两个 Wi-Fi 参数组都失败后，重置 AirPlay 身份并从 Bonjour 注册阶段重建 iAP2。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+                guard let self, self.active, self.generation == run, self.requested,
+                      !self.controlVerified, !self.recoveryScheduled else { return }
+                self.recoveryScheduled = true
+                self.onLog?(CWL("0x4301 后 8 秒仍无控制连接，请求重置 AirPlay 身份并重建 iAP2/Bonjour"))
+                self.stop()
+                self.onRecoveryRequested?()
             }
         }
     }

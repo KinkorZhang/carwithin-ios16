@@ -1,0 +1,86 @@
+name: Build unsigned IPA (CarWithin 1.2.0 + iOS 16 fix)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v1.2.0-ios16fix*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build iOS IPA
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      # The source tree intentionally does not ship the MFi accessory identity
+      # (certificate.p7b / leaf.cer / private.x963). The official public v1.2.0 IPA
+      # bundles these three files at the app root, so stage them from that release
+      # into App/BundledIdentity/ before generating the Xcode project.
+      - name: Stage MFi identity from official v1.2.0 IPA
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/official-ipa
+          curl -fL --retry 3 -o /tmp/official-ipa/CarWithin-1.2.0-unsigned.ipa \
+            "https://github.com/xmz28/CarWithin/releases/download/v1.2.0/CarWithin-1.2.0-unsigned.ipa"
+          unzip -q -o /tmp/official-ipa/CarWithin-1.2.0-unsigned.ipa -d /tmp/official-ipa/unpacked
+          APP_DIR="$(find /tmp/official-ipa/unpacked/Payload -maxdepth 1 -name '*.app' -type d | head -n 1)"
+          test -d "$APP_DIR"
+          mkdir -p "$GITHUB_WORKSPACE/App/BundledIdentity"
+          cp "$APP_DIR/certificate.p7b" "$APP_DIR/leaf.cer" "$APP_DIR/private.x963" "$GITHUB_WORKSPACE/App/BundledIdentity/"
+          ls -l "$GITHUB_WORKSPACE/App/BundledIdentity/"
+
+      - name: Generate Xcode project
+        env:
+          TDS_BUNDLE_IDENTIFIER: com.hanlinzhou.SameDeviceCarPlayPoC
+        run: python3 Tools/generate_project.py
+
+      - name: Build unsigned device app
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project TDSCarKit.xcodeproj \
+            -scheme TDSCarKit \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            -derivedDataPath build/source \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="build/source/Build/Products/Release-iphoneos/TDSCarKit.app"
+          test -d "$APP"
+          ls -l "$APP/certificate.p7b" "$APP/leaf.cer" "$APP/private.x963"
+          rm -rf build/ipa && mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          (cd build/ipa && zip -qry "$GITHUB_WORKSPACE/CarWithin-1.2.0-ios16fix-unsigned.ipa" Payload)
+          ls -lh "$GITHUB_WORKSPACE/CarWithin-1.2.0-ios16fix-unsigned.ipa"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-1.2.0-ios16fix-unsigned
+          path: CarWithin-1.2.0-ios16fix-unsigned.ipa
+          if-no-files-found: error

@@ -113,6 +113,10 @@ final class NativeReceiver {
     var onListening: ((UInt16) -> Void)?
     var onStartupMilestone: ((CarPlayMediaSession.StartupMilestone) -> Void)?
     var onControlVerified: (() -> Void)?
+    /// Fires only after the _airplay._tcp Bonjour record has actually been registered.
+    var onAirPlayServiceRegistered: (() -> Void)?
+    /// Pair-Verify succeeded but the peer closed before /auth-setup.
+    var onVerifiedNoAuth: (() -> Void)?
     var onVideo: ((Data, VideoCodec) -> Void)?
     var onProjectionVideoReady: (() -> Void)?
     var onFirstBrowserVideo: (() -> Void)?
@@ -472,7 +476,12 @@ final class NativeReceiver {
                     "flags": "0x4", "model": "TDSCarKit1,1", "srcvers": "509.11", "protovers": "1.1",
                     "pi": airPlayIdentity.identifier, "pk": airPlayIdentity.signingKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()]
                 candidate.service = NWListener.Service(name: configuration.name, type: "_airplay._tcp", txtRecord: NWTXTRecord(txt))
-                candidate.serviceRegistrationUpdateHandler = { [weak self] change in self?.log(CWL("Bonjour 注册状态：{1}", [String(describing: change)])) }
+                candidate.serviceRegistrationUpdateHandler = { [weak self] change in
+                    self?.log(CWL("Bonjour 注册状态：{1}", [String(describing: change)]))
+                    // Do not start iAP2 / answer 0x4301 until iOS can resolve the RTSP service.
+                    guard String(describing: change).lowercased().hasPrefix("add") else { return }
+                    DispatchQueue.main.async { [weak self] in self?.onAirPlayServiceRegistered?() }
+                }
             }
             listener = candidate
             candidate.stateUpdateHandler = { [weak self, weak candidate] state in
@@ -504,8 +513,16 @@ final class NativeReceiver {
                 }
             }
             candidate.newConnectionHandler = { [weak self, weak candidate] connection in
-                guard let self, self.generation == generation, self.listener === candidate,
-                      self.connections.count < 8 else { connection.cancel(); return }
+                guard let self, self.generation == generation, self.listener === candidate else {
+                    connection.cancel(); return
+                }
+                guard self.connections.count < 8 else {
+                    self.log(CWL("拒绝新的 RTSP TCP 连接：当前连接数已达上限（8）；远端 {1}",
+                        [String(describing: connection.endpoint)]))
+                    connection.cancel(); return
+                }
+                self.log(CWL("RTSP TCP 已被监听器接受：远端 {1}",
+                    [String(describing: connection.endpoint)]))
                 let id = UUID(); self.connections[id] = connection
                 let state = SessionState(credentials: self.airPlayIdentity)
                 self.sessions[id] = state
@@ -521,6 +538,7 @@ final class NativeReceiver {
                         }
                         self.receive(connection, id: id, state: state, configuration: configuration, identity: identity)
                     case .failed, .cancelled:
+                        self.reportVerifiedNoAuthIfNeeded(id: id, state: state)
                         if self.usesKoveVideoLifecycle { self.closeMediaSession(id: id, state: state) }
                         else { state.media?.stop(); self.sessions.removeValue(forKey: id); self.connections.removeValue(forKey: id) }
                     default: break
@@ -741,6 +759,13 @@ final class NativeReceiver {
         let verifiedStreams = CarPlayMediaSession.VerifiedMediaStreams()
         var parser = RTSPParser()
         var authenticated = false
+        var verifiedNoAuthReported = false
+        // A peer may close its TCP write side in the same receive callback that
+        // delivers the final RTSP request. Do not tear down the connection until
+        // every response queued for that callback has completed sending.
+        var pendingResponseSends = 0
+        var receiveCompleted = false
+        var receiveFinished = false
         var setup: PairSetup?
         var verify: PairVerify?
         var cipher: ControlCipher?
@@ -771,9 +796,34 @@ final class NativeReceiver {
                         self.log(CWL("{1} {2} [{3} 字节]", [String(describing: request.method), String(describing: request.target.prefix(100)), String(describing: request.body.count)]))
                         let response = try self.respond(request, state: state, configuration: configuration, identity: identity)
                         let encoded = response.encoded(for: request)
+                        if request.target == "/pair-verify", response.body == Data([0x06, 0x01, 0x04]) {
+                            let headerEnd = encoded.range(of: Data("\r\n\r\n".utf8))?.upperBound ?? encoded.endIndex
+                            let responseHeaders = String(data: encoded.prefix(upTo: headerEnd), encoding: .utf8) ?? "<header decode failed>"
+                            let bodyHex = response.body.map { String(format: "%02x", $0) }.joined()
+                            log(CWL("Pair-Verify M4 实际发送内容：PD={1}，User-Agent={2}；响应头=[{3}]；响应体={4}",
+                                [request.headers["x-apple-pd"] ?? "absent",
+                                 request.headers["user-agent"] ?? "absent",
+                                 responseHeaders.replacingOccurrences(of: "\r\n", with: " | "),
+                                 bodyHex]))
+                        }
                         let wire = try state.cipher?.encrypt(encoded) ?? encoded
+                        state.pendingResponseSends += 1
+                        let responseTarget = request.target
+                        let responseSequence = request.headers["cseq"] ?? "-"
                         connection.send(content: wire, completion: .contentProcessed { [weak self] error in
-                            if let error { self?.log(CWL("控制通道写入失败：{1}", [String(describing: error.localizedDescription)])); connection.cancel() }
+                            guard let self else { connection.cancel(); return }
+                            state.pendingResponseSends = max(0, state.pendingResponseSends - 1)
+                            if let error {
+                                self.log(CWL("RTSP 响应发送失败（{1}，CSeq {2}）：{3}",
+                                    [String(describing: responseTarget), String(describing: responseSequence),
+                                     String(describing: error.localizedDescription)]))
+                                state.receiveCompleted = true
+                                connection.cancel()
+                            } else {
+                                self.log(CWL("RTSP 响应发送完成（{1}，CSeq {2}）",
+                                    [String(describing: responseTarget), String(describing: responseSequence)]))
+                            }
+                            self.finishReceiveWhenDrained(connection, id: id, state: state)
                         })
                         input = Data()
                         if state.cipher == nil, let keys = state.verify?.keys {
@@ -790,18 +840,47 @@ final class NativeReceiver {
                     }
                 }
                 if complete || error != nil {
-                    self.finishReceive(connection, id: id, state: state)
+                    state.receiveCompleted = true
+                    if let error {
+                        self.log(CWL("控制连接接收结束：{1}", [String(describing: error.localizedDescription)]))
+                    } else {
+                        self.log("控制连接收到 TCP EOF")
+                    }
+                    if state.pendingResponseSends > 0 {
+                        self.log(CWL("等待 {1} 个 RTSP 响应发送完成后再关闭控制连接",
+                            [String(describing: state.pendingResponseSends)]))
+                    }
+                    self.finishReceiveWhenDrained(connection, id: id, state: state)
                 }
                 else { self.receive(connection, id: id, state: state, configuration: configuration, identity: identity) }
             } catch {
                 self.log(CWL("控制连接被拒绝：{1}", [String(describing: error)]))
-                self.finishReceive(connection, id: id, state: state)
+                state.receiveCompleted = true
+                self.finishReceiveWhenDrained(connection, id: id, state: state)
             }
         }
     }
+    private func finishReceiveWhenDrained(_ connection: NWConnection, id: UUID, state: SessionState) {
+        guard state.receiveCompleted, state.pendingResponseSends == 0, !state.receiveFinished else { return }
+        finishReceive(connection, id: id, state: state)
+    }
     private func finishReceive(_ connection: NWConnection, id: UUID, state: SessionState) {
+        guard !state.receiveFinished else { return }
+        state.receiveFinished = true
+        reportVerifiedNoAuthIfNeeded(id: id, state: state)
         if usesKoveVideoLifecycle { closeMediaSession(id: id, state: state); connection.cancel() }
-        else { connection.cancel(); connections.removeValue(forKey: id) }
+        else {
+            connection.cancel()
+            connections.removeValue(forKey: id)
+            sessions.removeValue(forKey: id)
+        }
+    }
+    private func reportVerifiedNoAuthIfNeeded(id: UUID, state: SessionState) {
+        guard connections[id] != nil, state.cipher != nil,
+              !state.authenticated, !state.verifiedNoAuthReported else { return }
+        state.verifiedNoAuthReported = true
+        log(CWL("诊断：Pair-Verify 已通过，但连接结束前未收到 /auth-setup；保留现有 AirPlay 身份，不自动清除配对记录"))
+        DispatchQueue.main.async { [weak self] in self?.onVerifiedNoAuth?() }
     }
     private func closeMediaSession(id: UUID, state: SessionState) {
         // Stop on the actual terminal receive event, even if NWConnection's later
@@ -996,7 +1075,9 @@ final class NativeReceiver {
                 state.media = media
             }
             do {
-                return RTSPResponse(body: try state.media!.setup(request.body), contentType: "application/x-apple-binary-plist")
+                let setupBody = try state.media!.setup(request.body)
+                log(CWL("CarPlay SETUP 已完成，媒体协商响应 {1} 字节", [String(setupBody.count)]))
+                return RTSPResponse(body: setupBody, contentType: "application/x-apple-binary-plist")
             } catch let refusal as CarPlayMediaSession.VerifiedMediaStreams.Refusal {
                 log(refusal == .reusedID ? "CarPlay screen: retired stream ID; a fresh video SETUP is required"
                                          : "CarPlay screen: stream ID history full; a new verified control session is required")
@@ -1005,7 +1086,7 @@ final class NativeReceiver {
         case ("RECORD", _):
             guard state.media != nil else { throw ProtocolError.malformed(CWL("在 SETUP 前收到 RECORD")) }
             if configuration.usesLocalIOS16Compatibility { reportStartupMilestone(.record) }
-            log(CWL("已接受 CarPlay RECORD，正在等待视频"))
+            log(CWL("已接受 CarPlay RECORD，正在等待视频；{1}", [state.media?.timingDiagnosticSummary ?? "时钟同步状态不可用"]))
             return RTSPResponse()
         case ("POST", "/pair-setup"):
             guard state.cipher == nil, let setup = state.setup else { throw ProtocolError.malformed(CWL("pair-setup 不可用")) }
@@ -1024,12 +1105,42 @@ final class NativeReceiver {
             }
             let body = try setup.handle(request.body)
             if setup.complete { log(CWL("Pair-Setup 已完成，已保存通过验证的控制端")) }
-            return RTSPResponse(body: body, contentType: "application/pairing+tlv8")
+            return RTSPResponse(body: body, contentType: "application/octet-stream")
         case ("POST", "/pair-verify"):
             guard state.cipher == nil, let verify = state.verify else { throw ProtocolError.malformed(CWL("pair-verify 不可用")) }
-            return RTSPResponse(body: try verify.handle(request.body), contentType: "application/pairing+tlv8")
+            let responseBody = try verify.handle(request.body)
+            let requestFields = try TLV8.decode(request.body)
+            let responseFields = try TLV8.decode(responseBody)
+            let requestState = requestFields[6]?.first ?? 0
+            let responseState = responseFields[6]?.first ?? 0
+            let responseHex = responseBody.map { String(format: "%02x", $0) }.joined()
+            let cseq = request.headers["cseq"] ?? "-"
+            let hkp = request.headers["x-apple-hkp"] ?? "absent"
+            let requestType = request.headers["content-type"] ?? "absent"
+            log(CWL("Pair-Verify M{1} 响应诊断：请求状态={2}，响应状态={3}，响应TLV={4}，CSeq={5}，HKP={6}，请求类型={7}，RTSP={8}",
+                [String(responseState), String(requestState), String(responseState), responseHex,
+                 cseq, hkp, requestType, request.version]))
+            return RTSPResponse(body: responseBody, contentType: "application/octet-stream")
         case ("GET", "/info"), ("POST", "/info"):
             let info = CarPlayInfo.build(configuration)
+            let displays = info["displays"] as? [[String: Any]] ?? []
+            let displayTypes = displays.compactMap { ($0["type"] as? NSNumber)?.intValue }
+            let displaySizes = displays.map { display in
+                "\((display["widthPixels"] as? NSNumber)?.intValue ?? 0)x\((display["heightPixels"] as? NSNumber)?.intValue ?? 0)"
+            }
+            let viewAreaSummaries = displays.map { display -> String in
+                let areas = display["viewAreas"] as? [[String: Any]] ?? []
+                let rects = areas.map { area -> String in
+                    let safe = area["safeArea"] as? [String: Any] ?? [:]
+                    return "view=\((area["originXPixels"] as? NSNumber)?.intValue ?? 0),\((area["originYPixels"] as? NSNumber)?.intValue ?? 0) \((area["widthPixels"] as? NSNumber)?.intValue ?? 0)x\((area["heightPixels"] as? NSNumber)?.intValue ?? 0); safe=\((safe["originXPixels"] as? NSNumber)?.intValue ?? 0),\((safe["originYPixels"] as? NSNumber)?.intValue ?? 0) \((safe["widthPixels"] as? NSNumber)?.intValue ?? 0)x\((safe["heightPixels"] as? NSNumber)?.intValue ?? 0)"
+                }
+                return "initial=\(display["initialViewArea"] ?? "missing"), adjacent=\(display["adjacentViewAreas"] ?? "missing"), areas=[\(rects.joined(separator: " | "))]"
+            }
+            log(CWL("响应 /info：显示器数量={1}，类型={2}，尺寸={3}，hevcInfo={4}，modes={5}",
+                [String(describing: displays.count), String(describing: displayTypes),
+                 String(describing: displaySizes), String(describing: info["hevcInfo"] != nil),
+                 String(describing: (info["modes"] as? [String: Any])?.keys.sorted() ?? [])]))
+            log(CWL("/info 主屏 viewAreas 诊断：{1}", [viewAreaSummaries.joined(separator: "; ")]))
             return RTSPResponse(body: try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0),
                                 contentType: "application/x-apple-binary-plist")
         case ("POST", "/auth-setup"):

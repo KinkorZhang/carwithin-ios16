@@ -26,18 +26,22 @@ final class PairingTests: XCTestCase {
         XCTAssertThrowsError(try receiver.receive(Data()))
     }
     func testPairVerifyTrustedControllerAndKeyDirections() throws { try verify(known: true) }
-    func testPairVerifyRejectsUnknownController() throws { try verify(known: false) }
+    func testPairVerifyReturnsUnknownPairingStatusForUnknownController() throws { try verify(known: false) }
+    func testPairVerifyReturnsUnknownPairingStatusForStaleControllerKey() throws { try verify(known: true, staleKey: true) }
     func testPairVerifyRejectsOutOfSequence() {
         let server = PairVerify(identifier: "receiver", signingKey: .init(), lookup: { _ in nil })
         XCTAssertThrowsError(try server.handle(TLV8.encode([(6, Data([3])), (5, Data(count: 16))])))
         XCTAssertNil(server.keys)
     }
-    private func verify(known: Bool) throws {
+    private func verify(known: Bool, staleKey: Bool = false) throws {
         let accessory = Curve25519.Signing.PrivateKey()
         let controller = Curve25519.Signing.PrivateKey()
         let clientEphemeral = Curve25519.KeyAgreement.PrivateKey()
         let server = PairVerify(identifier: "receiver", signingKey: accessory,
-            lookup: { id in known && id == "phone" ? controller.publicKey : nil })
+            lookup: { id in
+                guard id == "phone", known else { return nil }
+                return staleKey ? Curve25519.Signing.PrivateKey().publicKey : controller.publicKey
+            })
         let m2 = try TLV8.decode(server.handle(TLV8.encode([(6, Data([1])), (3, clientEphemeral.publicKey.rawRepresentation)])))
         let serverEphemeral = try XCTUnwrap(m2[3])
         let shared = try clientEphemeral.sharedSecretFromKeyAgreement(with: .init(rawRepresentation: serverEphemeral))
@@ -52,8 +56,12 @@ final class PairingTests: XCTestCase {
         let m3Box = try ChaChaPoly.seal(TLV8.encode([(1, Data("phone".utf8)), (10, signature)]),
             using: encryptionKey, nonce: PairVerify.nonce("PV-Msg03"))
         let m3 = TLV8.encode([(6, Data([3])), (5, m3Box.ciphertext + m3Box.tag)])
-        if !known {
-            XCTAssertThrowsError(try server.handle(m3)); XCTAssertNil(server.keys); return
+        if !known || staleKey {
+            let response = try TLV8.decode(server.handle(m3))
+            XCTAssertEqual(response[6], Data([2]))
+            XCTAssertEqual(response[7], Data([1]))
+            XCTAssertNil(server.keys)
+            return
         }
         XCTAssertEqual(try TLV8.decode(server.handle(m3))[6], Data([4]))
         let keys = try XCTUnwrap(server.keys)

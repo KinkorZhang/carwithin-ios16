@@ -22,6 +22,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let antBMS = ANTBMSController()
     private let bluetooth = BLEBootstrap()
     private let sameDevice = SameDeviceProbe()
+    /// iAP2 must start only after the AirPlay RTSP Bonjour record is visible.
+    private var airPlayServiceRegistered = false
+    private var pendingAccessoryStart: (() -> Void)?
     private let transportProbe = DirectAccessoryTransport()
     private let controlBrowser = CarPlayControlBrowser()
     private let receiverBrowser = TDSCarKitReceiverBrowser()
@@ -614,6 +617,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var displayedVideo = false
     private var identity: AccessoryIdentity?
     private var running = false
+    /// Prevent repeated AirPlay identity rotations if the peer still closes before /auth-setup.
+    private var identityRotatedForAuth = false
     private var checkingForUpdates = false
     private var updateCheckTask: Task<Void, Never>?
     private var updateTimer: Timer?
@@ -1145,6 +1150,36 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         receiver.onLog = { [weak self] in self?.log($0) }; bluetooth.onLog = { [weak self] in self?.log($0) }
         receiver.onStartupMilestone = { [weak self] in self?.sameDevice.noteStartupMilestone($0) }
         receiver.onControlVerified = { [weak self] in self?.sameDevice.didVerifyControl() }
+        receiver.onVerifiedNoAuth = { [weak self] in
+            guard let self, self.running, self.modeControl.selectedSegmentIndex == 1 else { return }
+            guard !self.identityRotatedForAuth else {
+                self.log(CWL("已更换过一次 AirPlay 接收端身份，iPhone 仍在 /auth-setup 前关闭连接；停止自动重试，请检查下一轮日志"))
+                self.statusLabel.text = CWL("AirPlay 身份重试后仍未完成授权，请查看连接日志。")
+                return
+            }
+            self.identityRotatedForAuth = true
+            self.log(CWL("Pair-Verify 已通过但未收到 /auth-setup；按参考实现更换 AirPlay 接收端 pi/pk，并清除旧控制端配对记录，保留 MFi 身份"))
+            self.stop()
+            let cleared = AirPlayCredentials.resetIdentity()
+            self.log(CWL("AirPlay 接收端身份重置：{1}；MFi 身份和 iAP2 配件标识不变", [cleared ? CWL("成功") : CWL("失败")]))
+            guard cleared else {
+                self.statusLabel.text = CWL("AirPlay 身份重置失败，请查看日志后手动重试。")
+                return
+            }
+            self.statusLabel.text = CWL("正在更换 AirPlay 身份并重新连接…")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                guard let self, !self.running else { return }
+                self.toggleReceiver()
+            }
+        }
+        receiver.onAirPlayServiceRegistered = { [weak self] in
+            guard let self, self.running else { return }
+            self.airPlayServiceRegistered = true
+            guard let pending = self.pendingAccessoryStart else { return }
+            self.pendingAccessoryStart = nil
+            self.log(CWL("AirPlay Bonjour 服务已注册，现在创建 iAP2 配件端点"))
+            pending()
+        }
         receiver.onFirstBrowserVideo = { [weak self] in
             guard let self, self.running, self.outputMode == .browser, self.browserBackgroundRecovery != .ready else { return }
             self.browserBackgroundRecovery = .ready
@@ -2425,6 +2460,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             UIApplication.shared.isIdleTimerDisabled = true
             let startupID = UUID()
             localStartupID = startupID
+            airPlayServiceRegistered = false
+            pendingAccessoryStart = nil
             receiver.onProjectionVideoReady = { [weak self] in
                 guard let self, self.running, self.localStartupID == startupID else { return }
                 let elapsed = Int((ProcessInfo.processInfo.systemUptime - startupAt) * 1000)
@@ -2438,7 +2475,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 self.log("本机 CarPlay 启动计时：控制监听就绪，累计 \(elapsed) ms")
                 var live = config; live.port = port
                 self.controlBrowser.start()
-                self.sameDevice.start(configuration: live, identity: identity)
+                let beginAccessory = { [weak self] in
+                    guard let self, self.running, self.localStartupID == startupID else { return }
+                    self.log(CWL("创建配件端点，开始建立 iAP2（AirPlay Bonjour 已就绪）"))
+                    self.sameDevice.start(configuration: live, identity: identity)
+                    self.sameDevice.bonjourDidRegister()
+                }
+                if self.airPlayServiceRegistered {
+                    beginAccessory()
+                } else {
+                    self.pendingAccessoryStart = beginAccessory
+                    self.log(CWL("等待 _airplay._tcp Bonjour 注册完成，暂不启动 iAP2"))
+                }
             }
             prepareExternalOutput(configuration: config)
             let requestNinebotNavigation: (() -> Void)? = retriesNinebotNavigation && ninebotVehicle?.garage.selected != nil
@@ -2639,6 +2687,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             antBMS.setReceiving(false)
         }
         localStartupID = nil
+        airPlayServiceRegistered = false
+        pendingAccessoryStart = nil
         receiver.onProjectionVideoReady = nil
         networkStartupTask?.cancel()
         networkStartupTask = nil

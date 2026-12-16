@@ -132,19 +132,30 @@ final class CarPlayMediaSession {
                 onLog?("本机 iOS 16 对时采用系统运行时间")
                 timing?.onClockMapped = { [weak self] in self?.onLog?("本机 iOS 16 已完成首次对时") }
             }
+            timing?.onLog = { [weak self] message in self?.onLog?(message) }
             let listener = try MediaTCPListener(queue: queue, peerAddress: peerAddress); eventListener = listener
             listener.onConnection = { [weak self, weak listener] connection in
                 guard let self else { return }
                 guard self.verifiedStreams == nil || self.eventListener === listener else { connection.stop(); return }
                 self.acceptEvent(connection)
             }
-            if let proposed = values["features"] as? [String] {
-                onLog?(CWL("iPhone 提议的会话功能：{1}", [String(describing: proposed.joined(separator: ", "))]))
+            let proposed = values["features"] as? [String] ?? []
+            onLog?(CWL("iPhone 提议的会话功能：{1}", [String(describing: proposed.joined(separator: ", "))]))
+            var features: [String]
+            if useUptimeClock {
+                // iOS 16 local sessions: explicitly acknowledge the proposed H.264 level.
+                // The iPhone reached RECORD but did not issue the type-110 video SETUP when
+                // only viewAreas was acknowledged (JohnWick2011/CarWithin-ios16fix).
+                features = proposed.filter {
+                    $0 == "viewAreas" || $0 == "h.264Level5.1" || ($0 == "hevc" && hevc)
+                }
+            } else {
+                features = hevc ? ["hevc", "viewAreas"] : ["viewAreas"]
+                if browserScreens != nil && verifiedStreams != nil { features.append("altScreen") }
             }
-            var features = hevc ? ["hevc", "viewAreas"] : ["viewAreas"]
-            if browserScreens != nil && verifiedStreams != nil { features.append("altScreen") }
             response = ["eventPort": listener.port, "timingPort": timing!.port, "enabledFeatures": features]
-            onLog?(CWL("事件/时钟同步监听器已就绪：{1}/{2}", [String(describing: listener.port), String(describing: timing!.port)]))
+            onLog?(CWL("事件/时钟同步监听器已就绪：{1}/{2}；初始 SETUP 无 streams，保守回应 enabledFeatures={3}",
+                [String(describing: listener.port), String(describing: timing!.port), features.joined(separator: ",")]))
         }
         return try PropertyListSerialization.data(fromPropertyList: response, format: .binary, options: 0)
     }
@@ -342,6 +353,7 @@ final class CarPlayMediaSession {
         armFirstVideoRecovery()
     }
     var hasEventChannel: Bool { event != nil && eventCipher != nil }
+    var timingDiagnosticSummary: String { timing?.diagnosticSummary ?? "时钟同步尚未初始化" }
     /// Full multitouch state: every slot is reported each time; missing slots report up.
     func touch(_ contacts: [CarPlayInfo.TouchContact]) {
         _ = sendHID(CarPlayInfo.HID.touch, CarPlayInfo.touchReport(contacts), label: CWL("触控"))

@@ -605,6 +605,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var skippedLocalVideo = false
     /// iOS 16 may suspend the inline sample-buffer layer on lock without ever starting PiP.
     private var backgroundWithoutPictureInPicture = false
+    /// Set whenever the app actually enters background. iOS 16/16.5 can freeze the inline
+    /// sample-buffer layer on lock even when PiP briefly starts and then closes, so returning
+    /// to foreground must always rebuild it regardless of the PiP state machine.
+    private var hasEnteredBackground = false
     /// The session survives backgrounding through PiP or the silent keep-alive audio.
     private var canRunInBackground: Bool { keepAlive.isRunning || pictureInPicture.canKeepSessionInBackground }
     private let fullscreenButton = UIButton(type: .system)
@@ -2987,9 +2991,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             log("极核仪表继续输出，手机预览已暂停；启用 BMS 卡片时使用兼容转码")
             return
         }
-        // iOS 16 often ignores automatic inline PiP on lock. Start it explicitly while the app
-        // is still active; fall back to the system automatic path only if a start is not possible.
-        pictureInPicture.awaitAutomaticStart(attemptImmediateStart: true)
+        // Rely on the system automatic inline PiP path. An explicit startPictureInPicture() here
+        // races with the automatic start on iOS 16 (one fails, the other opens and is closed
+        // seconds later); the foreground rebuild below is what actually restores a frozen layer.
+        pictureInPicture.awaitAutomaticStart()
     }
     @objc private func becameActive() {
         refreshNetworkAddresses()
@@ -2999,15 +3004,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self?.checkForUpdates(manual: false)
             self?.checkForVehiclePresetUpdates()
         }
-        let rebuildAfterLockedBackground = backgroundWithoutPictureInPicture
+        let rebuildAfterLockedBackground = backgroundWithoutPictureInPicture || hasEnteredBackground
         backgroundWithoutPictureInPicture = false
+        hasEnteredBackground = false
         pictureInPicture.returnedToForeground()
         receiver.setLocalVideoEnabled(true)
         if running { UIApplication.shared.isIdleTimerDisabled = true }
         resumeLocalVideo()
-        if rebuildAfterLockedBackground, running, displayedVideo, !pictureInPicture.isActive {
-            // The inline layer can stay frozen for minutes after an iOS 16 lock when PiP never
-            // started. Toggling PiP/fullscreen happened to fix it; rebuild the layer explicitly.
+        // iOS 16/16.5 leaves the inline sample-buffer layer frozen for tens of seconds to
+        // minutes after a lock, regardless of whether PiP ever started. Rebuild it on every
+        // real return from background (not only when a PiP failure was recorded) and request a
+        // fresh keyframe so the picture recovers without the user having to toggle PiP/fullscreen.
+        if rebuildAfterLockedBackground, running, displayedVideo {
             log(CWL("锁屏期间未保持画中画，返回前台后重建本机显示层并请求关键帧"))
             videoSurface.replacePictureInPictureLayer()
             videoSurface.onKeyframeNeeded?(CWL("锁屏后重建显示层"))
@@ -3187,6 +3195,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         DispatchQueue.main.async { [weak self] in self?.applyAppearance() }
     }
     @objc private func backgrounded() {
+        hasEnteredBackground = true
         stopVogeTestPattern()
         instrumentAutoStartGeneration = UUID()
         instrumentAutoStartTimer?.invalidate(); instrumentAutoStartTimer = nil

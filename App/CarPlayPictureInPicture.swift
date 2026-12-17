@@ -116,9 +116,18 @@ final class CarPlayPictureInPicture: NSObject {
 
     /// iOS owns the Home gesture transition. Allow its delegate callbacks to arrive before
     /// deciding whether a session without silent audio can survive in the background.
-    func awaitAutomaticStart() {
+    func awaitAutomaticStart(attemptImmediateStart: Bool = false) {
         guard !stopPending, autoWanted, ensureController() != nil,
-              !isStarting, !isActive, !awaitingSystemStart else { return }
+              !isStarting, !isActive, !awaitingSystemStart, !waitingForReadiness else { return }
+        // iOS 16.x frequently ignores automatic PiP when the screen locks. If the layer and
+        // controller are ready while the app is still active, start PiP ourselves instead of
+        // waiting for a system transition that may never arrive.
+        if attemptImmediateStart, let controller,
+           surface.isReadyForPictureInPicture, controller.isPictureInPicturePossible {
+            onLog?(CWL("iOS 16 兼容：离开前台前主动启动画中画"))
+            _ = start()
+            return
+        }
         waitingForReadiness = false
         awaitingSystemStart = true
         setStartDeadline(after: 4, message: CWL("iOS 未自动开启画中画，请检查系统的自动画中画设置"))

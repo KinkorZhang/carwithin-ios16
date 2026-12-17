@@ -603,6 +603,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     /// Local frames were dropped in the background; the display needs a new keyframe on return.
     private var skippedLocalVideo = false
+    /// iOS 16 may suspend the inline sample-buffer layer on lock without ever starting PiP.
+    private var backgroundWithoutPictureInPicture = false
     /// The session survives backgrounding through PiP or the silent keep-alive audio.
     private var canRunInBackground: Bool { keepAlive.isRunning || pictureInPicture.canKeepSessionInBackground }
     private let fullscreenButton = UIButton(type: .system)
@@ -1352,6 +1354,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         pictureInPicture.onFailure = { [weak self] in
             guard let self, self.running else { return }
             if UIApplication.shared.applicationState == .background {
+                self.backgroundWithoutPictureInPicture = true
                 if !self.keepAlive.isRunning { self.stop() }
             } else {
                 self.statusLabel.text = CWL("画中画未开启，可点「画中画」重试")
@@ -2755,6 +2758,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self.inlineVideoContainer.isHidden = true
         }
         skippedLocalVideo = false
+        backgroundWithoutPictureInPicture = false
         videoActions.isHidden = true; controlBar.isHidden = true
         hondaMirrorButton.isHidden = true
         hondaMirrorButton.isEnabled = true
@@ -2983,7 +2987,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             log("极核仪表继续输出，手机预览已暂停；启用 BMS 卡片时使用兼容转码")
             return
         }
-        pictureInPicture.awaitAutomaticStart()
+        // iOS 16 often ignores automatic inline PiP on lock. Start it explicitly while the app
+        // is still active; fall back to the system automatic path only if a start is not possible.
+        pictureInPicture.awaitAutomaticStart(attemptImmediateStart: true)
     }
     @objc private func becameActive() {
         refreshNetworkAddresses()
@@ -2993,10 +2999,19 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self?.checkForUpdates(manual: false)
             self?.checkForVehiclePresetUpdates()
         }
+        let rebuildAfterLockedBackground = backgroundWithoutPictureInPicture
+        backgroundWithoutPictureInPicture = false
         pictureInPicture.returnedToForeground()
         receiver.setLocalVideoEnabled(true)
         if running { UIApplication.shared.isIdleTimerDisabled = true }
         resumeLocalVideo()
+        if rebuildAfterLockedBackground, running, displayedVideo, !pictureInPicture.isActive {
+            // The inline layer can stay frozen for minutes after an iOS 16 lock when PiP never
+            // started. Toggling PiP/fullscreen happened to fix it; rebuild the layer explicitly.
+            log(CWL("锁屏期间未保持画中画，返回前台后重建本机显示层并请求关键帧"))
+            videoSurface.replacePictureInPictureLayer()
+            videoSurface.onKeyframeNeeded?(CWL("锁屏后重建显示层"))
+        }
         pictureInPicture.contentDidChange()
         pictureInPicture.sourceMayBeReady()
         if running, keepAliveSwitch.isOn { keepAlive.start() }
@@ -3182,6 +3197,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // before deciding the session cannot survive in the background.
         if keepAliveSwitch.isOn, !keepAlive.isRunning, keepAlive.start() { log(CWL("后台保持在进入后台时重试成功")) }
         if canRunInBackground {
+            backgroundWithoutPictureInPicture = !pictureInPicture.canKeepSessionInBackground
             log(keepAlive.isRunning ? CWL("App 已进入后台，CarPlay 继续运行") : CWL("App 已进入后台，由画中画保持运行"))
         } else {
             log(CWL("App 已进入后台且没有画中画或后台保持，iOS 会挂起 App，已停止 CarPlay"))
